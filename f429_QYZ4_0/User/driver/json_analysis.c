@@ -1,0 +1,572 @@
+#include "rtthread.h"
+#include "cJSON.h"
+#include "json_analysis.h"
+#include "aiot_mqtt_data.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "net_work.h"
+#include "OTA.h"
+#include "rtc_ctrl.h"
+
+#define DBG_TAG "app.cjson.tools.example1"
+#define DBG_LVL DBG_INFO
+#include <rtdbg.h>
+
+#define CHANGE_WATER_TIME_MAX_SEC    (24U * 60U * 60U)
+#define RINSE_TIME_MAX_SEC           (60U * 60U)
+#define RINSE_INTERVAL_MAX_SEC       (7U * 24U * 60U * 60U)
+
+/* 策略时间字段编码: 低 12bit = 起始分钟, 高 12bit = 结束分钟
+ * (见各 APP 的 isTimeInRange: Star = tp & 0xfff, End = tp >> 12 & 0xfff) */
+#define STRATEGY_TIME_PARAM_MAX      (0x0FFFFFFFUL)
+/* days_mask 只用 bit0-6(Week[8] 掩码表), bit7 永远匹配不上任何一天.
+ * 钳到 0x7F: 旧固件 valueint 截断会把 300 存成 44(周二/三/五), 新固件存 255
+ * (每天) —— 同一个下发两版执行日不同, 而且 Flash 里的旧值和新下发会存的值长期不一致.
+ * 统一钳到 0x7F 后, 设备现值与新下发存的值一致(都是"每天"). */
+#define STRATEGY_DAYS_MASK_MAX       (0x7FUL)
+
+/* 读取一个无符号整数字段.
+ * 直接把 ->valuedouble 赋给 uint32_t 会有两个问题:
+ *   1) 负数/超大值时越界转换是未定义行为;
+ *   2) 带小数的值被静默截断, 线上无法定位.
+ * 这里统一做类型/符号/范围校验, 非法值拒绝并打印日志.
+ * 语义: 非法值一律拒绝(返回 0), 由调用方保留旧值, 不把非法下发静默写成 0. */
+static uint8_t get_uint_field(cJSON *item, uint32_t maximum, const char *tag, const char *name, uint32_t *out)
+{
+	double value;
+
+	if (item == RT_NULL || !cJSON_IsNumber(item)) {
+		rt_kprintf("[JSON] %s.%s rejected: not a number\r\n", tag, name);
+		return 0;
+	}
+	value = item->valuedouble;
+	if (value < 0.0) {
+		rt_kprintf("[JSON] %s.%s rejected: negative value\r\n", tag, name);
+		return 0;
+	}
+	if (value > (double)maximum) {
+		rt_kprintf("[JSON] %s.%s limited to %lu\r\n", tag, name, (unsigned long)maximum);
+		*out = maximum;
+		return 1;
+	}
+	if (value != (double)(uint32_t)value) {
+		rt_kprintf("[JSON] %s.%s fractional value truncated\r\n", tag, name);
+	}
+	*out = (uint32_t)value;
+	return 1;
+}
+
+/* 取一个有界秒数字段. 与 get_uint_field 同一套语义:
+ * 非法值(非数字/负数)拒绝并返回 0, 调用方据此保留旧值; 超范围钳位到上限. */
+static uint8_t get_bounded_seconds(cJSON *item, uint32_t maximum, const char *name, uint32_t *out)
+{
+	uint32_t value;
+
+	if (get_uint_field(item, maximum, "param", name, &value) == 0U) {
+		return 0U;
+	}
+	*out = value;
+	return 1U;
+}
+
+/* 策略对象: days_mask + time_param_1..5
+ * 云端格式不变: 一个 days_mask + 5 个 time_param.
+ *  - days_mask 对 5 段统一生效(云端只给一份)
+ *  - time_param == 0 表示"空窗口/已清除": 存成 0/0, 执行层 start==end 兜底 -> 永不动作
+ *  - start > end / 分钟越界: 拒绝 + 保留旧值 + 告警 */
+struct Strategy_Params {
+	uint8_t  has_days_mask;
+	uint8_t  has_window[SCHED_WINDOW_COUNT];
+	uint8_t  days_mask;
+	uint16_t start_min[SCHED_WINDOW_COUNT];
+	uint16_t end_min[SCHED_WINDOW_COUNT];
+};
+
+static const char *const g_strategy_time_name[SCHED_WINDOW_COUNT] = {
+	"time_param_1", "time_param_2", "time_param_3", "time_param_4", "time_param_5"
+};
+
+/* 解析一个策略对象, 返回 1 表示至少有一个字段被成功解析 */
+static uint8_t parse_strategy_object(cJSON *strategy, const char *tag, struct Strategy_Params *out)
+{
+	cJSON *item;
+	uint32_t value;
+	uint32_t start_min;
+	uint32_t end_min;
+	uint8_t  i;
+	uint8_t  parsed = 0;
+
+	if (strategy == RT_NULL || !cJSON_IsObject(strategy)) {
+		rt_kprintf("[JSON] %s rejected: not an object\r\n", tag);
+		return 0;
+	}
+	memset(out, 0, sizeof(*out));
+
+	item = cJSON_GetObjectItem(strategy, "days_mask");
+	if (item != RT_NULL && get_uint_field(item, STRATEGY_DAYS_MASK_MAX, tag, "days_mask", &value) != 0U) {
+		out->has_days_mask = 1;
+		out->days_mask = (uint8_t)value;
+		parsed = 1;
+	}
+
+	for (i = 0; i < SCHED_WINDOW_COUNT; i++) {
+		item = cJSON_GetObjectItem(strategy, g_strategy_time_name[i]);
+		if (item == RT_NULL) {
+			continue;
+		}
+		if (get_uint_field(item, STRATEGY_TIME_PARAM_MAX, tag, g_strategy_time_name[i], &value) == 0U) {
+			continue;		/* 非法值: 保留旧值 */
+		}
+		start_min = value & 0xfffU;
+		end_min = (value >> 12) & 0xfffU;
+		if (aliot_time_param_out_of_range(value) != 0U) {
+			/* 12bit 分钟字段越界(>1439). 例如 0x0FFFF000 = 起始 0 + 结束 4095,
+			 * 执行器 current>=start && current<=end 恒真 = 全天开,
+			 * 一次异常下发就能把加热棒设成全天开. 必须拒绝. */
+			rt_kprintf("[JSON] %s.%s rejected: minute field out of range (start=%u end=%u)\r\n",
+						tag, g_strategy_time_name[i], (unsigned)start_min, (unsigned)end_min);
+			continue;
+		}
+		if (start_min > end_min) {
+			/* 起始 > 结束: 分钟区间恒假 -> 永不执行. 这样的窗口无论如何都是错的,
+			 * 解析层直接拒绝, 不让用户拿到"设置成功但不动". */
+			rt_kprintf("[JSON] %s.%s rejected: start(%u) > end(%u), window can never match\r\n",
+						tag, g_strategy_time_name[i], (unsigned)start_min, (unsigned)end_min);
+			continue;
+		}
+		/* value == 0 -> 空窗口(0/0), 执行层 start==end 兜底 -> 不动作.
+		 * 注意: 5 段必须能被单独清除, 所以这里接受 0 而不是拒绝. */
+		out->has_window[i] = 1;
+		out->start_min[i] = (uint16_t)start_min;
+		out->end_min[i] = (uint16_t)end_min;
+		parsed = 1;
+	}
+	return parsed;
+}
+
+/* 策略回执: 字段顺序与格式跟原来完全一致(云端/App 不用改),
+ * 5 段的值由内部的 start/end 重新打包. */
+static void report_strategy(const char *tag, uint8_t days_mask, const SchedModule *module)
+{
+	char reply_data[256];
+	uint32_t packed[SCHED_WINDOW_COUNT];
+	uint8_t  i;
+
+	for (i = 0; i < SCHED_WINDOW_COUNT; i++) {
+		packed[i] = (uint32_t)module->start_min[i] | ((uint32_t)module->end_min[i] << 12);
+	}
+	memset(reply_data, 0, sizeof(reply_data));
+	snprintf(reply_data, sizeof(reply_data),
+			 "{\"%s\":{\"days_mask\":%d,\"time_param_1\":%u,\"time_param_2\":%u,\"time_param_3\":%u,\"time_param_4\":%u,\"time_param_5\":%u}}",
+			 tag, (int)days_mask, packed[0], packed[1], packed[2], packed[3], packed[4]);
+	Aliyun_Property_Reported(reply_data);
+}
+
+/* 把解析出来的策略字段写回 SchedModule: 只覆盖本次真正下发的字段 */
+#define APPLY_STRATEGY_FIELDS(SLOT, SP)                                     \
+	do {                                                                      \
+		uint8_t wi_;                                                          \
+		if ((SP).has_days_mask) {                                             \
+			(SLOT).days_mask = (SP).days_mask;                                \
+		}                                                                     \
+		for (wi_ = 0; wi_ < SCHED_WINDOW_COUNT; wi_++) {                     \
+			if ((SP).has_window[wi_]) {                                       \
+				(SLOT).start_min[wi_] = (SP).start_min[wi_];                   \
+				(SLOT).end_min[wi_] = (SP).end_min[wi_];                     \
+			}                                                                 \
+		}                                                                     \
+	} while (0)
+
+/* 策略解析统一入口: 解析 -> 应用到临时变量 -> 落盘 -> 成功才写回全局并回执
+ * 顺序很关键:
+ *   - 变更只发生在局部临时变量上, 全局 aliot_data 在落盘期间一个字节都没动,
+ *     所以执行器(1 秒轮询)绝对不会看到未持久化的值 -> 不会出现"先按新策略动了
+ *     硬件, 落盘失败后又回滚"的时间差.
+ *   - 落盘失败时全局没被改过, 不需要回滚, 只需要告警 + 不回执(云端超时让用户重试). */
+#define HANDLE_STRATEGY(PROP, MOD)                                          \
+	do {                                                                      \
+		if (cJSON_HasObjectItem(object, PROP)) {                              \
+			struct Strategy_Params strategy_parsed;                           \
+			struct Aliot_data tmp_data;                                       \
+			if (parse_strategy_object(cJSON_GetObjectItem(object, PROP), PROP,\
+									  &strategy_parsed)) {                       \
+				tmp_data = aliot_data;                                        \
+				APPLY_STRATEGY_FIELDS(tmp_data.MOD, strategy_parsed);          \
+				rt_kprintf("%s: days_mask=%d win=%d~%d/%d~%d/%d~%d/%d~%d/%d~%d\r\n",\
+							PROP, (int)(tmp_data.MOD).days_mask,               \
+							(int)(tmp_data.MOD).start_min[0], (int)(tmp_data.MOD).end_min[0], \
+							(int)(tmp_data.MOD).start_min[1], (int)(tmp_data.MOD).end_min[1], \
+							(int)(tmp_data.MOD).start_min[2], (int)(tmp_data.MOD).end_min[2], \
+							(int)(tmp_data.MOD).start_min[3], (int)(tmp_data.MOD).end_min[3], \
+							(int)(tmp_data.MOD).start_min[4], (int)(tmp_data.MOD).end_min[4]); \
+				if (aliot_data_save_now(&tmp_data) == RT_EOK) {                \
+					aliot_data = tmp_data;                                   \
+					report_strategy(PROP, tmp_data.MOD.days_mask, &tmp_data.MOD); \
+				} else {                                                     \
+					rt_kprintf("[FLASH] %s persist FAILED, nothing applied\r\n",\
+								PROP);                                         \
+				}                                                             \
+			}                                                                 \
+		}                                                                     \
+	} while (0)
+
+/* 落盘成功才回执; 失败则全局一个字节都没动(变更只在 candidate 上), 告警且不回执.
+ * 失败时云端收不到回执 -> App 超时并重试, 比拿到一个假的"已设置"强.
+ * 开关类属性尤其重要: 落盘失败时如果 RAM 已经改了, 设备会按新状态动, 而 Flash
+ * 还是旧值, 重启后行为又变回去. 先落盘再写回全局就没有这个窗口. */
+static uint8_t persist_then_report(struct Aliot_data *candidate, const char *what, const char *reply)
+{
+	if (aliot_data_save_now(candidate) == RT_EOK) {
+		aliot_data = *candidate;
+		Aliyun_Property_Reported((char *)reply);
+		return 1U;
+	}
+	rt_kprintf("[FLASH] %s persist FAILED, nothing applied\r\n", what);
+	return 0U;
+}
+
+struct rt_event json_analysis_event;
+/* 物模型解析线程是否已就绪.
+ * 蓝牙模块 (User/driver/wh-ble105.c) 会把手机下发的属性设置转发到本模块,
+ * 转发前必须确认事件对象已初始化, 否则 rt_event_send 会操作未初始化的对象. */
+uint8_t json_analysis_ready = 0;
+
+//#define HELLO_JSON_DATA 		"{\"type\":\"api\",\"api\":\"hello\"}"
+
+
+void rt_cjson_tools_example1_entry(void *p)
+{
+	rt_err_t result; 
+	rt_uint32_t recved;
+	while(1){
+		cJSON *json;
+		result = rt_event_recv(&json_analysis_event, (EVENT_JSON_ANNLAYSIS|EVENT_JSON_OTA|EVENT_JSON_OTA_DOWNLOAD),						
+							  RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR,
+							  RT_WAITING_FOREVER, &recved);
+		if(result == RT_EOK){//接收到JSON任务
+			accepted_flag = 1;
+			if(recved == EVENT_JSON_ANNLAYSIS){		//物模型
+				json = cJSON_Parse(aliot_mqtt_reception.data);		//分析json数据
+				if(json == RT_NULL){
+					//非法 JSON 直接丢弃: cJSON 内部有 NULL 保护不会崩, 但原来既没有日志也没有回执, 线上无法定位
+					rt_kprintf("[JSON] parse failed, %d bytes dropped\r\n", aliot_mqtt_reception.dataLength);
+				}
+				else if(cJSON_HasObjectItem(json,"serverSendTime")){			//时间戳获取
+					cJSON *object = cJSON_GetObjectItem(json, "serverSendTime");
+					if(cJSON_IsString(object) && object->valuestring != RT_NULL){
+						aliot_data.serverSendTime = atoll(object->valuestring);
+					}else if(cJSON_IsNumber(object)){
+						aliot_data.serverSendTime = (long long)object->valuedouble;
+					}else{
+						rt_kprintf("[JSON] serverSendTime ignored: unexpected type\r\n");
+					}
+//					rt_kprintf("serverSendTime: %lld\r\n",aliot_data.serverSendTime);
+					timestampToDateTime(aliot_data.serverSendTime);
+				}
+				if(json != RT_NULL && cJSON_HasObjectItem(json,"params")){					//属性值设置
+					char reply_data[400] = {'\0'};
+					rt_kprintf("params: -------------------\r\n");
+					cJSON *object = cJSON_GetObjectItem(json, "params");
+if(cJSON_HasObjectItem(object,"Germicidal_lamp")){					//杀菌灯总开关
+						struct Aliot_data tmp_data;
+						tmp_data = aliot_data;
+						SCHED_SET_ON(tmp_data.Germicidal, cJSON_GetObjectItem(object, "Germicidal_lamp")->valueint);
+						rt_kprintf("Germicidal_lamp = %d\r\n", SCHED_ON(tmp_data.Germicidal));
+						persist_then_report(&tmp_data, "Germicidal_lamp",
+							SCHED_ON(tmp_data.Germicidal) ? "{\"Germicidal_lamp\":1}" : "{\"Germicidal_lamp\":0}");
+					}
+if (cJSON_HasObjectItem(object, "Feed")){							//喂食器总开关
+						struct Aliot_data tmp_data;
+						tmp_data = aliot_data;
+						SCHED_SET_ON(tmp_data.Feed, cJSON_GetObjectItem(object, "Feed")->valueint);
+						rt_kprintf("Feed = %d\r\n", SCHED_ON(tmp_data.Feed));
+						persist_then_report(&tmp_data, "Feed",
+							SCHED_ON(tmp_data.Feed) ? "{\"Feed\":1}" : "{\"Feed\":0}");
+					}
+if(cJSON_HasObjectItem(object,"Temp5")){					//Temp5总开关
+						struct Aliot_data tmp_data;
+						tmp_data = aliot_data;
+						SCHED_SET_ON(tmp_data.Temp5, cJSON_GetObjectItem(object, "Temp5")->valueint);
+						rt_kprintf("Temp5 = %d\r\n", SCHED_ON(tmp_data.Temp5));
+						persist_then_report(&tmp_data, "Temp5",
+							SCHED_ON(tmp_data.Temp5) ? "{\"Temp5\":1}" : "{\"Temp5\":0}");
+					}
+if(cJSON_HasObjectItem(object,"Temp6")){					//Temp6总开关
+						struct Aliot_data tmp_data;
+						tmp_data = aliot_data;
+						SCHED_SET_ON(tmp_data.Temp6, cJSON_GetObjectItem(object, "Temp6")->valueint);
+						rt_kprintf("Temp6 = %d\r\n", SCHED_ON(tmp_data.Temp6));
+						persist_then_report(&tmp_data, "Temp6",
+							SCHED_ON(tmp_data.Temp6) ? "{\"Temp6\":1}" : "{\"Temp6\":0}");
+					}
+					if(cJSON_HasObjectItem(object,"WorkMode")){							//工作模式
+						aliot_data.WorkMode = cJSON_GetObjectItem(object, "WorkMode")->valueint;
+						rt_kprintf("WorkMode = %d\r\n",aliot_data.WorkMode);
+						memset(reply_data,0,sizeof(reply_data));
+						snprintf(reply_data,sizeof(reply_data),"{\"WorkMode\":%d}",aliot_data.WorkMode);
+						Aliyun_Property_Reported(reply_data);		
+					}
+					if(cJSON_HasObjectItem(object,"FishType")){							//鱼种
+						aliot_data.FishType = cJSON_GetObjectItem(object, "FishType")->valueint;
+						rt_kprintf("FishType = %d\r\n",aliot_data.FishType);
+						memset(reply_data,0,sizeof(reply_data));
+						snprintf(reply_data,sizeof(reply_data),"{\"FishType\":%d}",aliot_data.FishType);
+						Aliyun_Property_Reported(reply_data);		
+					}
+					if(cJSON_HasObjectItem(object,"TargetPH")){							//目标PH值
+						aliot_data.TargetPH = cJSON_GetObjectItem(object, "TargetPH")->valuedouble;
+						rt_kprintf("TargetPH = %f\r\n",aliot_data.TargetPH);
+						memset(reply_data,0,sizeof(reply_data));
+						snprintf(reply_data,sizeof(reply_data),"{\"TargetPH\":%f}",aliot_data.TargetPH);
+						Aliyun_Property_Reported(reply_data);		
+					}
+					/* V4 物模型回执原则: 固件里存在执行者, 才允许解析并回执.
+					 * V4 工程里只有 Feed.c 有喂食执行代码(其他 APP 的 .c 未参与编译);
+					 * Temp7 / LED1 / LED2 在 V4 根本没有执行者, 所以不解析、不落库、不回执.
+					 * 云端继续下发会超时 —— 这是正确的失败, 比回"已设置"但没有灯会动诚实. */
+					HANDLE_STRATEGY("GermicidallampStrategy", Germicidal);
+					HANDLE_STRATEGY("Temp5Strategy", Temp5);
+					HANDLE_STRATEGY("Temp6Strategy", Temp6);
+					HANDLE_STRATEGY("FeedStrategy", Feed);
+					if(cJSON_HasObjectItem(object,"One_Change_Water_Time")){			//单次换水时间
+						uint32_t new_value = 0U;
+						if(get_bounded_seconds(cJSON_GetObjectItem(object, "One_Change_Water_Time"),
+									CHANGE_WATER_TIME_MAX_SEC, "One_Change_Water_Time", &new_value)){
+							aliot_data.Change_Water.One_Change_Water_Time = new_value;
+							rt_kprintf("One_Change_Water_Time = %d\r\n",aliot_data.Change_Water.One_Change_Water_Time);
+							memset(reply_data,0,sizeof(reply_data));
+							snprintf(reply_data,sizeof(reply_data),"{\"One_Change_Water_Time\":%d}"
+																	,aliot_data.Change_Water.One_Change_Water_Time);
+							Aliyun_Property_Reported(reply_data);
+						}
+						/* 非法值: 保留旧值(get_bounded_seconds 已打印告警), 不回执, 不制造假成功 */
+					}
+					if(cJSON_HasObjectItem(object,"ChangeWater")){						//换水总开关
+						aliot_data.Change_Water.ChangeWater = cJSON_GetObjectItem(object, "ChangeWater")->valueint;
+						rt_kprintf("ChangeWater = %d\r\n",aliot_data.Change_Water.ChangeWater);
+						if(aliot_data.Change_Water.ChangeWater){
+							Aliyun_Property_Reported("{\"ChangeWater\":1}");
+						}else{
+							Aliyun_Property_Reported("{\"ChangeWater\":0}");
+						}
+					}
+					if(cJSON_HasObjectItem(object,"RinsePump")){						//反冲总开关
+						aliot_data.Rinse.RinsePump = cJSON_GetObjectItem(object, "RinsePump")->valueint;
+						rt_kprintf("RinsePump = %d\r\n",aliot_data.Rinse.RinsePump);
+						if(aliot_data.Rinse.RinsePump){
+							Aliyun_Property_Reported("{\"RinsePump\":1}");
+						}else{
+							Aliyun_Property_Reported("{\"RinsePump\":0}");
+						}
+					}
+					if(cJSON_HasObjectItem(object,"Once_Rinse")){					//一次性冲洗(只开冲洗泵)
+						aliot_data.Once_Rinse = cJSON_GetObjectItem(object, "Once_Rinse")->valueint;
+						rt_kprintf("Once_Rinse = %d\r\n",aliot_data.Once_Rinse);
+						Aliyun_Property_Reported("{\"Once_Rinse\":0}");	// 设备立即回 0,告知 App 已收到
+					}
+					if(cJSON_HasObjectItem(object,"One_Rinse_Time")){					//单次反冲时间
+						uint32_t new_value = 0U;
+						if(get_bounded_seconds(cJSON_GetObjectItem(object, "One_Rinse_Time"),
+									RINSE_TIME_MAX_SEC, "One_Rinse_Time", &new_value)){
+							aliot_data.Rinse.One_Rinse_Time = new_value;
+							rt_kprintf("One_Rinse_Time = %d\r\n",aliot_data.Rinse.One_Rinse_Time);
+							memset(reply_data,0,sizeof(reply_data));
+							snprintf(reply_data,sizeof(reply_data),"{\"One_Rinse_Time\":%d}"
+																	,aliot_data.Rinse.One_Rinse_Time);
+							Aliyun_Property_Reported(reply_data);
+						}
+						/* 非法值: 保留旧值(get_bounded_seconds 已打印告警), 不回执, 不制造假成功 */
+					}
+					if(cJSON_HasObjectItem(object,"interval_Time")){					//自动反冲洗间隔时间（B/C分支）
+						uint32_t new_value = 0U;
+						if(get_bounded_seconds(cJSON_GetObjectItem(object, "interval_Time"),
+									RINSE_INTERVAL_MAX_SEC, "interval_Time", &new_value)){
+							aliot_data.Rinse.interval_Time = new_value;
+							rt_kprintf("interval_Time = %d\r\n",aliot_data.Rinse.interval_Time);
+							memset(reply_data,0,sizeof(reply_data));
+							snprintf(reply_data,sizeof(reply_data),"{\"interval_Time\":%d}"
+																	,aliot_data.Rinse.interval_Time);
+							Aliyun_Property_Reported(reply_data);
+						}
+						/* 非法值: 保留旧值(get_bounded_seconds 已打印告警), 不回执, 不制造假成功 */
+					}
+					if(cJSON_HasObjectItem(object,"Rinse_Time")){						//手动反冲洗运行时间（B/C分支）
+						uint32_t new_value = 0U;
+						if(get_bounded_seconds(cJSON_GetObjectItem(object, "Rinse_Time"),
+									RINSE_TIME_MAX_SEC, "Rinse_Time", &new_value)){
+							aliot_data.Rinse.Rinse_Time = new_value;
+							rt_kprintf("Rinse_Time = %d\r\n",aliot_data.Rinse.Rinse_Time);
+							memset(reply_data,0,sizeof(reply_data));
+							snprintf(reply_data,sizeof(reply_data),"{\"Rinse_Time\":%d}"
+																	,aliot_data.Rinse.Rinse_Time);
+							Aliyun_Property_Reported(reply_data);
+						}
+						/* 非法值: 保留旧值(get_bounded_seconds 已打印告警), 不回执, 不制造假成功 */
+					}
+					/* Lighting properties removed from V4 product; no state update or success report. */
+if(cJSON_HasObjectItem(object,"CirculationPump")){					//循环泵总开关
+						struct Aliot_data tmp_data;
+						tmp_data = aliot_data;
+						SCHED_SET_ON(tmp_data.CirculationPump, cJSON_GetObjectItem(object, "CirculationPump")->valueint);
+						rt_kprintf("CirculationPump = %d\r\n", SCHED_ON(tmp_data.CirculationPump));
+						persist_then_report(&tmp_data, "CirculationPump",
+							SCHED_ON(tmp_data.CirculationPump) ? "{\"CirculationPump\":1}" : "{\"CirculationPump\":0}");
+					}
+if(cJSON_HasObjectItem(object,"Pump_gear")){						//循环泵挡位
+						struct Aliot_data tmp_data;
+						tmp_data = aliot_data;
+						SCHED_SET_GEAR(tmp_data.CirculationPump, cJSON_GetObjectItem(object, "Pump_gear")->valueint);
+						rt_kprintf("Pump_gear = %d\r\n", SCHED_GEAR(tmp_data.CirculationPump));
+						memset(reply_data,0,sizeof(reply_data));
+						snprintf(reply_data,sizeof(reply_data),"{\"Pump_gear\":%d}"
+													,SCHED_GEAR(tmp_data.CirculationPump));
+						persist_then_report(&tmp_data, "Pump_gear", reply_data);
+					}
+					HANDLE_STRATEGY("CirculationPumpStrategy", CirculationPump);
+if(cJSON_HasObjectItem(object,"WavePump")){					//造浪泵总开关
+						struct Aliot_data tmp_data;
+						tmp_data = aliot_data;
+						SCHED_SET_ON(tmp_data.WavePump, cJSON_GetObjectItem(object, "WavePump")->valueint);
+						rt_kprintf("WavePump = %d\r\n", SCHED_ON(tmp_data.WavePump));
+						persist_then_report(&tmp_data, "WavePump",
+							SCHED_ON(tmp_data.WavePump) ? "{\"WavePump\":1}" : "{\"WavePump\":0}");
+					}
+if(cJSON_HasObjectItem(object,"wave_gear")){						//造浪泵挡位
+						struct Aliot_data tmp_data;
+						tmp_data = aliot_data;
+						SCHED_SET_GEAR(tmp_data.WavePump, cJSON_GetObjectItem(object, "wave_gear")->valueint);
+						rt_kprintf("wave_gear = %d\r\n", SCHED_GEAR(tmp_data.WavePump));
+						memset(reply_data,0,sizeof(reply_data));
+						snprintf(reply_data,sizeof(reply_data),"{\"wave_gear\":%d}"
+													,SCHED_GEAR(tmp_data.WavePump));
+						persist_then_report(&tmp_data, "wave_gear", reply_data);
+					}
+					HANDLE_STRATEGY("WavePumpStrategy", WavePump);
+					if(cJSON_HasObjectItem(object,"Filter_water")){					//是否根据过滤仓来开始造浪泵档位
+						aliot_data.Filter_water = cJSON_GetObjectItem(object, "Filter_water")->valueint;
+						rt_kprintf("Filter_water = %d\r\n",aliot_data.Filter_water);
+						if(aliot_data.Filter_water){
+							Aliyun_Property_Reported("{\"Filter_water\":1}");
+						}else{
+							Aliyun_Property_Reported("{\"Filter_water\":0}");
+						}
+					}
+					if(cJSON_HasObjectItem(object,"Lack_water")){					//是否根据清水仓来开启水泵
+						aliot_data.Lack_water = cJSON_GetObjectItem(object, "Lack_water")->valueint;
+						rt_kprintf("Lack_water = %d\r\n",aliot_data.Lack_water);
+						if(aliot_data.Lack_water){
+							Aliyun_Property_Reported("{\"Lack_water\":1}");
+						}else{
+							Aliyun_Property_Reported("{\"Lack_water\":0}");
+						}
+					}
+					if(cJSON_HasObjectItem(object,"DrainageCmd")){				//排污启动
+						aliot_data.DrainageCmd = cJSON_GetObjectItem(object, "DrainageCmd")->valueint;
+						rt_kprintf("DrainageCmd = %d\r\n",aliot_data.DrainageCmd);
+						memset(reply_data,0,sizeof(reply_data));
+						snprintf(reply_data,sizeof(reply_data),"{\"DrainageCmd\":%d}"
+																,aliot_data.DrainageCmd);
+						Aliyun_Property_Reported(reply_data);
+					}
+				}
+				cJSON_Delete(json);	//释放Cjson的数据
+			}
+			else if(recved == EVENT_JSON_OTA){						//OTA数据分析
+				json = cJSON_Parse(aliot_mqtt_reception.data);		//分析json数据
+				if(json == RT_NULL){
+					rt_kprintf("[JSON] OTA payload parse failed, %d bytes dropped\r\n", aliot_mqtt_reception.dataLength);
+				}
+				else if(cJSON_HasObjectItem(json,"data")){
+					cJSON *data = cJSON_GetObjectItem(json, "data");
+					if(cJSON_HasObjectItem(data,"size")){					//文件大小
+						ota_data.size = cJSON_GetObjectItem(data, "size")->valuedouble;
+						rt_kprintf("ota_data.size: %ld\r\n",ota_data.size);
+					}
+if(cJSON_HasObjectItem(data,"version")){				//固件版本
+						cJSON *version = cJSON_GetObjectItem(data, "version");
+						if(cJSON_IsString(version) && version->valuestring != RT_NULL){
+							memset(ota_data.version,0,sizeof(ota_data.version));
+							strncpy(ota_data.version,version->valuestring,sizeof(ota_data.version)-1);
+							rt_kprintf("ota_data.version: %s\r\n",ota_data.version);
+						}
+					}
+					if(cJSON_HasObjectItem(data,"md5")){					//文件大小
+						cJSON *md5 = cJSON_GetObjectItem(data, "md5");
+						if(cJSON_IsString(md5) && md5->valuestring != RT_NULL){
+							memset(ota_data.md5,0,sizeof(ota_data.md5));
+							strncpy(ota_data.md5,md5->valuestring,sizeof(ota_data.md5)-1);
+							rt_kprintf("ota_data.md5: %s\r\n",ota_data.md5);
+						}
+					}
+					if(cJSON_HasObjectItem(data,"streamId")){				//通过MQTT协议下载OTA升级包时的唯一标识
+						ota_data.streamId = cJSON_GetObjectItem(data, "streamId")->valuedouble;
+						rt_kprintf("ota_data.streamId: %ld\r\n",ota_data.streamId);
+						ota_flag = 1;
+						rt_thread_resume(OTA_APPID);				//启动OTA任务
+					}
+				}
+				cJSON_Delete(json);	//释放Cjson的数据
+			}
+			else if(recved == EVENT_JSON_OTA_DOWNLOAD){				//OTA下载数据分析
+				json = cJSON_Parse(ota_data.json);		//分析json数据
+				if(json == RT_NULL){
+					rt_kprintf("[JSON] OTA chunk parse failed, chunk dropped\r\n");
+				}
+				else if(cJSON_HasObjectItem(json,"data")){
+					cJSON *data = cJSON_GetObjectItem(json, "data");
+					if(cJSON_HasObjectItem(data,"bOffset")){					//当前文件分片对应字节的起始地址，与请求数据中的offset值相同。单位字节。			
+						ota_data.bOffset = cJSON_GetObjectItem(data, "bOffset")->valueint;
+						rt_kprintf("ota_data.bOffset: %ld\r\n",ota_data.bOffset);
+					}
+					if(cJSON_HasObjectItem(data,"bSize")){						//当前文件分片的大小，单位字节
+						ota_data.bSize = cJSON_GetObjectItem(data, "bSize")->valueint;
+						rt_kprintf("ota_data.bSize: %ld\r\n",ota_data.bSize);
+					}
+					if(cJSON_HasObjectItem(data,"fileLength")){					//文件的总大小，单位字节。
+						ota_data.fileLength = cJSON_GetObjectItem(data, "fileLength")->valueint;
+						rt_kprintf("ota_data.fileLength: %ld\r\n",ota_data.fileLength);
+						rt_event_send(&ota_download_event,EVENT_OTA_DOWNLOAD);	
+					}
+				}
+				cJSON_Delete(json);	//释放Cjson的数据
+			}
+		}
+		rt_thread_mdelay(100);
+	}
+}
+
+//  create thread
+int rt_cjson_tools_example1_init(void)
+{
+    rt_thread_t thread = RT_NULL;
+	rt_err_t result; 
+	
+	/* 初始化事件对象 */
+    result = rt_event_init(&json_analysis_event, "json_analysis_event", RT_IPC_FLAG_PRIO);
+    if (result != RT_EOK)
+    {
+        rt_kprintf("init json_analysis_event failed.\n");
+        return -1;
+    }
+    json_analysis_ready = 1;
+    thread = rt_thread_create(
+							"cjson_t_e1",
+							rt_cjson_tools_example1_entry,
+							RT_NULL,
+							RT_CJSON_TOOLS_EXAMPLE_STACK_SZIE,
+							RT_CJSON_TOOLS_EXAMPLE_PRIORITY,
+							10);
+    if (thread == RT_NULL)
+    {
+        LOG_E("Failed to create an example");
+        return -RT_ERROR;
+    }
+    if (rt_thread_startup(thread) != RT_EOK)
+    {
+        LOG_E("Unable to start sample thread");
+        return -RT_ERROR;
+    }
+    return RT_EOK;
+}
+INIT_APP_EXPORT(rt_cjson_tools_example1_init);
