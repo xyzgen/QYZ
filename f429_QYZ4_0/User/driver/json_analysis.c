@@ -72,9 +72,11 @@ static uint8_t get_bounded_seconds(cJSON *item, uint32_t maximum, const char *na
 
 /* 策略对象: days_mask + time_param_1..5
  * 云端格式不变: 一个 days_mask + 5 个 time_param.
- *  - days_mask 对 5 段统一生效(云端只给一份)
- *  - time_param == 0 表示"空窗口/已清除": 存成 0/0, 执行层 start==end 兜底 -> 永不动作
- *  - start > end / 分钟越界: 拒绝 + 保留旧值 + 告警 */
+ *  - 云端的 days_mask 复制到 5 段(每段自带星期掩码), 段与段互不影响
+ *  - time_param 外部是 12 bit 打包(start | end<<12), 内部解成 11 bit 存
+ *  - time_param == 0 -> 该段清成零长度窗口(start=end=0, 执行层跳过).
+ *    星期掩码保留: 回执的 days_mask 是 5 段按位 AND, 保留才和云端下发值对得上
+ *  - start > end(配错, 跨午夜请拆两段) / 分钟越界: 拒绝 + 保留旧值 + 告警 */
 struct Strategy_Params {
 	uint8_t  has_days_mask;
 	uint8_t  has_window[SCHED_WINDOW_COUNT];
@@ -128,10 +130,18 @@ static uint8_t parse_strategy_object(cJSON *strategy, const char *tag, struct St
 						tag, g_strategy_time_name[i], (unsigned)start_min, (unsigned)end_min);
 			continue;
 		}
-		/* start > end 现在是合法的跨午夜窗口: 时长 = (end-start+1440)%1440,
-		 * 执行层按"开始+时长"判定, 单段就能表达 22:00-06:00, 不需要拆两段. */
-		/* value == 0 -> 空窗口(0/0), 执行层 start==end 兜底 -> 不动作.
-		 * 注意: 5 段必须能被单独清除, 所以这里接受 0 而不是拒绝. */
+		if (start_min > end_min) {
+			/* 起始 > 结束: 分钟区间恒不匹配, 属于配错.
+			 * 明确拒绝 + 不回执, 让用户知道是配置问题(跨午夜请拆成两段:
+			 * 22:00-23:59 + 00:00-06:00), 而不是"设置成功但设备不动". */
+			rt_kprintf("[JSON] %s.%s rejected: start(%u) > end(%u), cross-midnight must be split into two windows\r\n",
+						tag, g_strategy_time_name[i], (unsigned)start_min, (unsigned)end_min);
+			continue;
+		}
+		/* value == 0 -> 该段清成零长度窗口(start=end=0), 执行层按空窗口跳过.
+		 * 注意: 5 段必须能被单独清除, 所以这里接受 0 而不是拒绝.
+		 * 星期掩码保留(不清零): 回执的 days_mask = 5 段按位 AND,
+		 * 清掉的话回执会变成 0, 和云端下发的 days_mask 对不上. */
 		out->has_window[i] = 1;
 		out->start_min[i] = (uint16_t)start_min;
 		out->end_min[i] = (uint16_t)end_min;
@@ -140,38 +150,56 @@ static uint8_t parse_strategy_object(cJSON *strategy, const char *tag, struct St
 	return parsed;
 }
 
-/* 策略回执: 字段顺序与格式跟原来完全一致(云端/App 不用改),
- * 5 段的值由内部的 start/end 重新打包. */
-static void report_strategy(const char *tag, uint8_t days_mask, const SchedModule *module)
+/* 把解析结果写进模块(只改本次下发的字段):
+ *   - days_mask(若下发) -> 复制到 5 段
+ *   - time_param_N(若下发) -> 改该段的 start/end, 星期与档位沿用该段现值 */
+static void sched_apply_strategy(struct Aliot_data *d, uint8_t mod, const struct Strategy_Params *sp)
+{
+	uint8_t i;
+
+	if (d == 0 || mod >= SCHED_MOD_COUNT) {
+		return;
+	}
+	if (sp->has_days_mask) {
+		for (i = 0; i < SCHED_WINDOW_COUNT; i++) {
+			uint32_t w = d->modules[mod].win[i];
+			d->modules[mod].win[i] = (w & ~(uint32_t)(SCHED_WIN_DAYS_MASK << SCHED_WIN_DAYS_SHIFT))
+					| (((uint32_t)sp->days_mask & SCHED_WIN_DAYS_MASK) << SCHED_WIN_DAYS_SHIFT);
+		}
+	}
+	for (i = 0; i < SCHED_WINDOW_COUNT; i++) {
+		if (sp->has_window[i]) {
+			uint32_t w = d->modules[mod].win[i];
+			uint8_t days = sched_win_days(w);
+			uint8_t gear = sched_mod_gear(d, mod);
+			d->modules[mod].win[i] = sched_win_make(sp->start_min[i], sp->end_min[i], gear, days);
+		}
+	}
+}
+
+/* 策略回执: 字段顺序与格式跟原来完全一致(云端/App 不用改).
+ * time_param_N 按外部 12 bit 打包重新拼; days_mask 取 5 段按位 AND
+ * (云端那一份对所有段统一生效, 回出去的那份必须对所有段都成立). */
+static void report_strategy(const char *tag, const struct Aliot_data *d, uint8_t mod)
 {
 	char reply_data[256];
 	uint32_t packed[SCHED_WINDOW_COUNT];
-	uint8_t  i;
+	uint8_t days_and = SCHED_WIN_DAYS_MASK;
+	uint8_t i;
 
+	memset(packed, 0, sizeof(packed));
 	for (i = 0; i < SCHED_WINDOW_COUNT; i++) {
-		packed[i] = (uint32_t)module->start_min[i] | ((uint32_t)module->end_min[i] << 12);
+		uint32_t w = d->modules[mod].win[i];
+		packed[i] = ((uint32_t)sched_win_start(w) & 0xFFFU)
+				| (((uint32_t)sched_win_end(w) & 0xFFFU) << 12);
+		days_and &= sched_win_days(w);
 	}
 	memset(reply_data, 0, sizeof(reply_data));
 	snprintf(reply_data, sizeof(reply_data),
 			 "{\"%s\":{\"days_mask\":%d,\"time_param_1\":%u,\"time_param_2\":%u,\"time_param_3\":%u,\"time_param_4\":%u,\"time_param_5\":%u}}",
-			 tag, (int)days_mask, packed[0], packed[1], packed[2], packed[3], packed[4]);
+			 tag, (int)days_and, packed[0], packed[1], packed[2], packed[3], packed[4]);
 	Aliyun_Property_Reported(reply_data);
 }
-
-/* 把解析出来的策略字段写回 SchedModule: 只覆盖本次真正下发的字段 */
-#define APPLY_STRATEGY_FIELDS(SLOT, SP)                                     \
-	do {                                                                      \
-		uint8_t wi_;                                                          \
-		if ((SP).has_days_mask) {                                             \
-			(SLOT).days_mask = (SP).days_mask;                                \
-		}                                                                     \
-		for (wi_ = 0; wi_ < SCHED_WINDOW_COUNT; wi_++) {                     \
-			if ((SP).has_window[wi_]) {                                       \
-				(SLOT).start_min[wi_] = (SP).start_min[wi_];                   \
-				(SLOT).end_min[wi_] = (SP).end_min[wi_];                     \
-			}                                                                 \
-		}                                                                     \
-	} while (0)
 
 /* 策略解析统一入口: 解析 -> 应用到临时变量 -> 落盘 -> 成功才写回全局并回执
  * 顺序很关键:
@@ -185,19 +213,24 @@ static void report_strategy(const char *tag, uint8_t days_mask, const SchedModul
 			struct Strategy_Params strategy_parsed;                           \
 			struct Aliot_data tmp_data;                                       \
 			if (parse_strategy_object(cJSON_GetObjectItem(object, PROP), PROP,\
-									  &strategy_parsed)) {                       \
+										  &strategy_parsed)) {                       \
 				tmp_data = aliot_data;                                        \
-				APPLY_STRATEGY_FIELDS(tmp_data.MOD, strategy_parsed);          \
-				rt_kprintf("%s: days_mask=%d win=%d~%d/%d~%d/%d~%d/%d~%d/%d~%d\r\n",\
-							PROP, (int)(tmp_data.MOD).days_mask,               \
-							(int)(tmp_data.MOD).start_min[0], (int)(tmp_data.MOD).end_min[0], \
-							(int)(tmp_data.MOD).start_min[1], (int)(tmp_data.MOD).end_min[1], \
-							(int)(tmp_data.MOD).start_min[2], (int)(tmp_data.MOD).end_min[2], \
-							(int)(tmp_data.MOD).start_min[3], (int)(tmp_data.MOD).end_min[3], \
-							(int)(tmp_data.MOD).start_min[4], (int)(tmp_data.MOD).end_min[4]); \
+				sched_apply_strategy(&tmp_data, MOD, &strategy_parsed);        \
+				rt_kprintf("%s: days=%d w0=%d~%d w1=%d~%d w2=%d~%d w3=%d~%d w4=%d~%d\r\n", PROP, \
+							(int)sched_win_days(tmp_data.modules[MOD].win[0]),    \
+							(int)sched_win_start(tmp_data.modules[MOD].win[0]),   \
+							(int)sched_win_end(tmp_data.modules[MOD].win[0]),     \
+							(int)sched_win_start(tmp_data.modules[MOD].win[1]),   \
+							(int)sched_win_end(tmp_data.modules[MOD].win[1]),     \
+							(int)sched_win_start(tmp_data.modules[MOD].win[2]),   \
+							(int)sched_win_end(tmp_data.modules[MOD].win[2]),     \
+							(int)sched_win_start(tmp_data.modules[MOD].win[3]),   \
+							(int)sched_win_end(tmp_data.modules[MOD].win[3]),     \
+							(int)sched_win_start(tmp_data.modules[MOD].win[4]),   \
+							(int)sched_win_end(tmp_data.modules[MOD].win[4]));     \
 				if (aliot_data_save_now(&tmp_data) == RT_EOK) {                \
 					aliot_data = tmp_data;                                   \
-					report_strategy(PROP, tmp_data.MOD.days_mask, &tmp_data.MOD); \
+					report_strategy(PROP, &aliot_data, MOD);                  \
 				} else {                                                     \
 					rt_kprintf("[FLASH] %s persist FAILED, nothing applied\r\n",\
 								PROP);                                         \
@@ -266,34 +299,34 @@ void rt_cjson_tools_example1_entry(void *p)
 if(cJSON_HasObjectItem(object,"Germicidal_lamp")){					//杀菌灯总开关
 						struct Aliot_data tmp_data;
 						tmp_data = aliot_data;
-						SCHED_SET_ON(tmp_data.Germicidal, cJSON_GetObjectItem(object, "Germicidal_lamp")->valueint);
-						rt_kprintf("Germicidal_lamp = %d\r\n", SCHED_ON(tmp_data.Germicidal));
+						sched_mod_set_on(&tmp_data, SCHED_MOD_GERMICIDAL, cJSON_GetObjectItem(object, "Germicidal_lamp")->valueint);
+						rt_kprintf("Germicidal_lamp = %d\r\n", sched_mod_on(&tmp_data, SCHED_MOD_GERMICIDAL));
 						persist_then_report(&tmp_data, "Germicidal_lamp",
-							SCHED_ON(tmp_data.Germicidal) ? "{\"Germicidal_lamp\":1}" : "{\"Germicidal_lamp\":0}");
+							sched_mod_on(&tmp_data, SCHED_MOD_GERMICIDAL) ? "{\"Germicidal_lamp\":1}" : "{\"Germicidal_lamp\":0}");
 					}
 if (cJSON_HasObjectItem(object, "Feed")){							//喂食器总开关
 						struct Aliot_data tmp_data;
 						tmp_data = aliot_data;
-						SCHED_SET_ON(tmp_data.Feed, cJSON_GetObjectItem(object, "Feed")->valueint);
-						rt_kprintf("Feed = %d\r\n", SCHED_ON(tmp_data.Feed));
+						sched_mod_set_on(&tmp_data, SCHED_MOD_FEED, cJSON_GetObjectItem(object, "Feed")->valueint);
+						rt_kprintf("Feed = %d\r\n", sched_mod_on(&tmp_data, SCHED_MOD_FEED));
 						persist_then_report(&tmp_data, "Feed",
-							SCHED_ON(tmp_data.Feed) ? "{\"Feed\":1}" : "{\"Feed\":0}");
+							sched_mod_on(&tmp_data, SCHED_MOD_FEED) ? "{\"Feed\":1}" : "{\"Feed\":0}");
 					}
 if(cJSON_HasObjectItem(object,"Temp5")){					//Temp5总开关
 						struct Aliot_data tmp_data;
 						tmp_data = aliot_data;
-						SCHED_SET_ON(tmp_data.Temp5, cJSON_GetObjectItem(object, "Temp5")->valueint);
-						rt_kprintf("Temp5 = %d\r\n", SCHED_ON(tmp_data.Temp5));
+						sched_mod_set_on(&tmp_data, SCHED_MOD_TEMP5, cJSON_GetObjectItem(object, "Temp5")->valueint);
+						rt_kprintf("Temp5 = %d\r\n", sched_mod_on(&tmp_data, SCHED_MOD_TEMP5));
 						persist_then_report(&tmp_data, "Temp5",
-							SCHED_ON(tmp_data.Temp5) ? "{\"Temp5\":1}" : "{\"Temp5\":0}");
+							sched_mod_on(&tmp_data, SCHED_MOD_TEMP5) ? "{\"Temp5\":1}" : "{\"Temp5\":0}");
 					}
 if(cJSON_HasObjectItem(object,"Temp6")){					//Temp6总开关
 						struct Aliot_data tmp_data;
 						tmp_data = aliot_data;
-						SCHED_SET_ON(tmp_data.Temp6, cJSON_GetObjectItem(object, "Temp6")->valueint);
-						rt_kprintf("Temp6 = %d\r\n", SCHED_ON(tmp_data.Temp6));
+						sched_mod_set_on(&tmp_data, SCHED_MOD_TEMP6, cJSON_GetObjectItem(object, "Temp6")->valueint);
+						rt_kprintf("Temp6 = %d\r\n", sched_mod_on(&tmp_data, SCHED_MOD_TEMP6));
 						persist_then_report(&tmp_data, "Temp6",
-							SCHED_ON(tmp_data.Temp6) ? "{\"Temp6\":1}" : "{\"Temp6\":0}");
+							sched_mod_on(&tmp_data, SCHED_MOD_TEMP6) ? "{\"Temp6\":1}" : "{\"Temp6\":0}");
 					}
 					if(cJSON_HasObjectItem(object,"WorkMode")){							//工作模式
 						aliot_data.WorkMode = cJSON_GetObjectItem(object, "WorkMode")->valueint;
@@ -320,10 +353,10 @@ if(cJSON_HasObjectItem(object,"Temp6")){					//Temp6总开关
 					 * V4 工程里只有 Feed.c 有喂食执行代码(其他 APP 的 .c 未参与编译);
 					 * Temp7 / LED1 / LED2 在 V4 根本没有执行者, 所以不解析、不落库、不回执.
 					 * 云端继续下发会超时 —— 这是正确的失败, 比回"已设置"但没有灯会动诚实. */
-					HANDLE_STRATEGY("GermicidallampStrategy", Germicidal);
-					HANDLE_STRATEGY("Temp5Strategy", Temp5);
-					HANDLE_STRATEGY("Temp6Strategy", Temp6);
-					HANDLE_STRATEGY("FeedStrategy", Feed);
+					HANDLE_STRATEGY("GermicidallampStrategy", SCHED_MOD_GERMICIDAL);
+					HANDLE_STRATEGY("Temp5Strategy", SCHED_MOD_TEMP5);
+					HANDLE_STRATEGY("Temp6Strategy", SCHED_MOD_TEMP6);
+					HANDLE_STRATEGY("FeedStrategy", SCHED_MOD_FEED);
 					if(cJSON_HasObjectItem(object,"One_Change_Water_Time")){			//单次换水时间
 						uint32_t new_value = 0U;
 						if(get_bounded_seconds(cJSON_GetObjectItem(object, "One_Change_Water_Time"),
@@ -403,41 +436,41 @@ if(cJSON_HasObjectItem(object,"Temp6")){					//Temp6总开关
 if(cJSON_HasObjectItem(object,"CirculationPump")){					//循环泵总开关
 						struct Aliot_data tmp_data;
 						tmp_data = aliot_data;
-						SCHED_SET_ON(tmp_data.CirculationPump, cJSON_GetObjectItem(object, "CirculationPump")->valueint);
-						rt_kprintf("CirculationPump = %d\r\n", SCHED_ON(tmp_data.CirculationPump));
+						sched_mod_set_on(&tmp_data, SCHED_MOD_CIRCULATION, cJSON_GetObjectItem(object, "CirculationPump")->valueint);
+						rt_kprintf("CirculationPump = %d\r\n", sched_mod_on(&tmp_data, SCHED_MOD_CIRCULATION));
 						persist_then_report(&tmp_data, "CirculationPump",
-							SCHED_ON(tmp_data.CirculationPump) ? "{\"CirculationPump\":1}" : "{\"CirculationPump\":0}");
+							sched_mod_on(&tmp_data, SCHED_MOD_CIRCULATION) ? "{\"CirculationPump\":1}" : "{\"CirculationPump\":0}");
 					}
 if(cJSON_HasObjectItem(object,"Pump_gear")){						//循环泵挡位
 						struct Aliot_data tmp_data;
 						tmp_data = aliot_data;
-						SCHED_SET_GEAR(tmp_data.CirculationPump, cJSON_GetObjectItem(object, "Pump_gear")->valueint);
-						rt_kprintf("Pump_gear = %d\r\n", SCHED_GEAR(tmp_data.CirculationPump));
+						sched_mod_set_gear(&tmp_data, SCHED_MOD_CIRCULATION, cJSON_GetObjectItem(object, "Pump_gear")->valueint);
+						rt_kprintf("Pump_gear = %d\r\n", sched_mod_gear(&tmp_data, SCHED_MOD_CIRCULATION));
 						memset(reply_data,0,sizeof(reply_data));
 						snprintf(reply_data,sizeof(reply_data),"{\"Pump_gear\":%d}"
-													,SCHED_GEAR(tmp_data.CirculationPump));
+													,sched_mod_gear(&tmp_data, SCHED_MOD_CIRCULATION));
 						persist_then_report(&tmp_data, "Pump_gear", reply_data);
 					}
-					HANDLE_STRATEGY("CirculationPumpStrategy", CirculationPump);
+					HANDLE_STRATEGY("CirculationPumpStrategy", SCHED_MOD_CIRCULATION);
 if(cJSON_HasObjectItem(object,"WavePump")){					//造浪泵总开关
 						struct Aliot_data tmp_data;
 						tmp_data = aliot_data;
-						SCHED_SET_ON(tmp_data.WavePump, cJSON_GetObjectItem(object, "WavePump")->valueint);
-						rt_kprintf("WavePump = %d\r\n", SCHED_ON(tmp_data.WavePump));
+						sched_mod_set_on(&tmp_data, SCHED_MOD_WAVEPUMP, cJSON_GetObjectItem(object, "WavePump")->valueint);
+						rt_kprintf("WavePump = %d\r\n", sched_mod_on(&tmp_data, SCHED_MOD_WAVEPUMP));
 						persist_then_report(&tmp_data, "WavePump",
-							SCHED_ON(tmp_data.WavePump) ? "{\"WavePump\":1}" : "{\"WavePump\":0}");
+							sched_mod_on(&tmp_data, SCHED_MOD_WAVEPUMP) ? "{\"WavePump\":1}" : "{\"WavePump\":0}");
 					}
 if(cJSON_HasObjectItem(object,"wave_gear")){						//造浪泵挡位
 						struct Aliot_data tmp_data;
 						tmp_data = aliot_data;
-						SCHED_SET_GEAR(tmp_data.WavePump, cJSON_GetObjectItem(object, "wave_gear")->valueint);
-						rt_kprintf("wave_gear = %d\r\n", SCHED_GEAR(tmp_data.WavePump));
+						sched_mod_set_gear(&tmp_data, SCHED_MOD_WAVEPUMP, cJSON_GetObjectItem(object, "wave_gear")->valueint);
+						rt_kprintf("wave_gear = %d\r\n", sched_mod_gear(&tmp_data, SCHED_MOD_WAVEPUMP));
 						memset(reply_data,0,sizeof(reply_data));
 						snprintf(reply_data,sizeof(reply_data),"{\"wave_gear\":%d}"
-													,SCHED_GEAR(tmp_data.WavePump));
+													,sched_mod_gear(&tmp_data, SCHED_MOD_WAVEPUMP));
 						persist_then_report(&tmp_data, "wave_gear", reply_data);
 					}
-					HANDLE_STRATEGY("WavePumpStrategy", WavePump);
+					HANDLE_STRATEGY("WavePumpStrategy", SCHED_MOD_WAVEPUMP);
 					if(cJSON_HasObjectItem(object,"Filter_water")){					//是否根据过滤仓来开始造浪泵档位
 						aliot_data.Filter_water = cJSON_GetObjectItem(object, "Filter_water")->valueint;
 						rt_kprintf("Filter_water = %d\r\n",aliot_data.Filter_water);

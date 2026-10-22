@@ -38,9 +38,9 @@ static void drainage_release_lock(void)
 /* ================== 辅助：计算循环泵档位对应功率 ================== */
 static inline uint16_t drainage_get_pump_power(void)
 {
-    if (SCHED_ON(aliot_data.CirculationPump)) {
-        return (uint16_t)(SCHED_GEAR(aliot_data.CirculationPump) * 100 +
-                          (SCHED_GEAR(aliot_data.CirculationPump) > 0 ? 300 : 0));
+    if (sched_mod_on(&aliot_data, SCHED_MOD_CIRCULATION)) {
+        return (uint16_t)(sched_mod_gear(&aliot_data, SCHED_MOD_CIRCULATION) * 100 +
+                          (sched_mod_gear(&aliot_data, SCHED_MOD_CIRCULATION) > 0 ? 300 : 0));
     }
     return 0;
 }

@@ -327,7 +327,7 @@ void ChangeWater_entry(void *parameter){
 					timeout++;
 					if(timeout >= 5){
 						timeout = 0;
-						Circulating_pump(SCHED_GEAR(aliot_data.CirculationPump) * 100 + (SCHED_GEAR(aliot_data.CirculationPump) > 0 ? 300 : 0));
+						Circulating_pump(sched_mod_gear(&aliot_data, SCHED_MOD_CIRCULATION) * 100 + (sched_mod_gear(&aliot_data, SCHED_MOD_CIRCULATION) > 0 ? 300 : 0));
 						ChangeWater_state = 5;
 					}
 				}break;

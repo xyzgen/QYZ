@@ -33,13 +33,17 @@ extern "C" {
 /* "QEZ4" */
 #define ALIOT_STORE_MAGIC             0x51445A34UL
 /* 记录区格式版本: 记录布局(字段增删/顺序/槽结构)变化时必须 +1.
- * v2: 每槽增加 4 字节 CRC(半写记录检测) */
-#define ALIOT_STORE_VERSION           2U
+ * v2: 每槽增加 4 字节 CRC(半写记录检测)
+ * v3: 调度布局改成"每段 32 bit 打包"(start11|end11|gear3|days7),
+ *     段级星期/档位进了段字, 模块级只剩总开关+模块档位(6 模块 x 4 bit).
+ *     sizeof 从 200 变成 192 —— record_size 能自动拦住旧记录区;
+ *     但只要哪天改出"大小相同、布局不同"的版本, 仍然必须手动 bump. */
+#define ALIOT_STORE_VERSION           3U
 /* 找不到有效记录 */
 #define ALIOT_STORE_NOT_FOUND         0xFFFFFFFFUL
 /* 每槽额外开销: 4 字节 CRC */
 #define ALIOT_STORE_SLOT_OVERHEAD     4U
-/* 单条记录上限(写完读回校验用的缓冲), struct Aliot_data 当前 104 字节 */
+/* 单条记录上限(写完读回校验用的缓冲), struct Aliot_data 当前 192 字节 */
 #define ALIOT_STORE_MAX_RECORD_SIZE   512U
 /* 12bit 分钟字段的合法上限: 一天 1440 分钟(00:00 ~ 23:59) */
 #define ALIOT_STORE_MINUTE_MAX        1439U
@@ -219,49 +223,42 @@ static inline uint8_t aliot_time_param_out_of_range(uint32_t time_param)
 	return 0U;
 }
 
-/* 时间字段越界(脏数据, 例如 0x0FFFF000 的结束分钟 4095)一律归零:
- * 归零后起始==结束, 执行层判定为不在范围内.
- * 注意: 0 本身不是"越界"(它是"未设置"的初值), 保持不动. */
-#define ALIOT_STORE_SANITIZE_TP(v)                                    \
-	do {                                                                \
-		if (aliot_time_param_out_of_range((v)) != 0U) {                 \
-			(v) = 0U;                                                   \
-		}                                                              \
-	} while (0)
-
-/* days_mask 只用 bit0-6, bit7 永远匹配不上任何一天.
+/* days_mask 只用 bit0-6(段字里占 7 bit), bit7 永远匹配不上任何一天.
  * 钳到 0x7F 让"Flash 里的现值"和"新下发会存的值"一致
- * (旧固件 valueint 截断会存成 44 这种值, 跟新行为对不上) */
-#define ALIOT_STORE_SANITIZE_DAYS(v)                                  \
-	do {                                                                \
-		if ((v) > ALIOT_STORE_DAYS_MASK_MAX) {                          \
-			(v) = ALIOT_STORE_DAYS_MASK_MAX;                            \
-		}                                                              \
-	} while (0)
+ * (旧固件 valueint 截断会存成 44 这种值, 跟新行为对不上).
+ * 注意: 段字里 days 只占 7 bit, 结构上不可能超过 0x7F, 所以这里不再需要
+ * 单独的钳位宏 —— 越界的脏数据在 aliot_store_sanitize_module 里整段清零. */
 
-/* 调度模块兜底: 分钟越界(脏数据)归零.
- * 注意: start > end 现在是合法的跨午夜窗口, 不能归零!
- * 归零后 start==end, 执行层按"空窗口"跳过 -> 与"非法下发被拒"的结论一致.
- * flags 只保留 bit0(开关) + bit1-3(档位), bit4-7 是预留位, 脏数据要清掉. */
-static inline void aliot_store_sanitize_module(SchedModule *m)
+/* 调度段兜底(32 bit 打包字: start11 | end11 | gear3 | days7).
+ * 脏数据来源: 旧记录区(0xFF 填充)、半写记录被 CRC 放行、越界下发.
+ * 判定规则(和解析层一致):
+ *   - start/end 分钟 > 1439 -> 越界(11 bit 装得下 0-2047, 但合法只有 0-1439)
+ *   - start > end -> 解析层已拒绝, 脏数据里出现就是错的
+ *   命中上面任意一条 -> 整段清零(不是只清分钟):
+ *   段字整体清零后 days=0 = 该段无效, 执行层直接跳过, 最安全.
+ *   只清分钟的话, 档位/星期位可能留着垃圾值, 属于"半合法"状态, 更难查. */
+static inline void aliot_store_sanitize_module(uint32_t *win)
 {
 	uint8_t i;
 
-	if (m == 0) {
+	if (win == 0) {
 		return;
 	}
-	if (m->days_mask > ALIOT_STORE_DAYS_MASK_MAX) {
-		m->days_mask = ALIOT_STORE_DAYS_MASK_MAX;
-	}
 	for (i = 0; i < SCHED_WINDOW_COUNT; i++) {
-		if (m->start_min[i] > ALIOT_STORE_MINUTE_MAX) {
-			m->start_min[i] = 0U;
-		}
-		if (m->end_min[i] > ALIOT_STORE_MINUTE_MAX) {
-			m->end_min[i] = 0U;
+		uint16_t start_min = sched_win_start(win[i]);
+		uint16_t end_min = sched_win_end(win[i]);
+
+		if (start_min > ALIOT_STORE_MINUTE_MAX || end_min > ALIOT_STORE_MINUTE_MAX
+			|| start_min > end_min) {
+			win[i] = 0U;
 		}
 	}
-	m->flags = (uint8_t)(m->flags & 0x0FU);
+}
+
+/* 模块级 flags 兜底: 6 个模块 x 4 bit = 24 bit, 高 8 bit 是预留位(脏数据清掉) */
+static inline void aliot_store_sanitize_flags(struct Aliot_data *data)
+{
+	data->module_flags &= (uint32_t)SCHED_MF_ALL_MASK;
 }
 
 /* 浮点是否非法(Inf / NaN).
@@ -291,6 +288,8 @@ static inline void aliot_data_apply_defaults(struct Aliot_data *data)
  * Targetnitrite 会是 NaN, TargetDO/TargetTemperature 会是 -1 */
 static inline void aliot_data_sanitize(struct Aliot_data *data)
 {
+	uint8_t i;
+
 	if (data == 0) {
 		return;
 	}
@@ -309,12 +308,10 @@ static inline void aliot_data_sanitize(struct Aliot_data *data)
 	if (data->Once_Rinse == 0xFFU) {
 		data->Once_Rinse = 0;
 	}
-	aliot_store_sanitize_module(&data->Germicidal);
-	aliot_store_sanitize_module(&data->Temp5);
-	aliot_store_sanitize_module(&data->Temp6);
-	aliot_store_sanitize_module(&data->Feed);
-	aliot_store_sanitize_module(&data->CirculationPump);
-	aliot_store_sanitize_module(&data->WavePump);
+	aliot_store_sanitize_flags(data);
+	for (i = 0; i < SCHED_MOD_COUNT; i++) {
+		aliot_store_sanitize_module(data->modules[i].win);
+	}
 }
 
 #ifdef __cplusplus

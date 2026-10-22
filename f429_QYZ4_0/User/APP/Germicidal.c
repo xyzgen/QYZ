@@ -15,27 +15,17 @@
 static uint8_t Week[8] = {0x00,0x01,0x02,0x04,0x08,0x10,0x20,0x40};
 						//  0     1    2    3    4    5    6     日
 
-static int isTimeInRange(int currentHour, int currentMinute, const SchedModule *module) {
-return sched_module_in_range(module, currentHour, currentMinute);
-}
-
 void Germicidal_entry(void *parameter){
 //	RTC_ctrl.GetDate.WeekDay;
 
 	while(1){
-		if(SCHED_ON(aliot_data.Germicidal) == 1){			//判断总开关
-			if(aliot_data.Germicidal.days_mask & Week[RTC_ctrl.GetDate.WeekDay]){		//判断星期
-				if(isTimeInRange(RTC_ctrl.GetTime.Hours,RTC_ctrl.GetTime.Minutes,&aliot_data.Germicidal)){	//判断是否在规定时间
-					OPEN_Germicidal;		//打开杀菌灯
-				}else{
-					CLOSE_Germicidal;		//关闭杀菌灯
-				}
+		if(sched_module_should_run(&aliot_data, SCHED_MOD_GERMICIDAL,
+				RTC_ctrl.GetTime.Hours, RTC_ctrl.GetTime.Minutes,
+				Week[RTC_ctrl.GetDate.WeekDay])){
+				OPEN_Germicidal;		//打开杀菌灯
 			}else{
 				CLOSE_Germicidal;		//关闭杀菌灯
 			}
-		}else{
-			CLOSE_Germicidal;		//关闭杀菌灯
-		}
 		rt_thread_mdelay(1000);
 	}
 }

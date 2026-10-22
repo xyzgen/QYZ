@@ -20,10 +20,6 @@ extern uint32_t CGQ1_duration, CGQ2_duration;
 extern volatile uint8_t g_action_lock;
 static uint8_t Week[8] = {0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40};
 //  0     1    2    3    4    5    6     日
-static int isTimeInRange(int currentHour, int currentMinute, const SchedModule *module) {
-return sched_module_in_range(module, currentHour, currentMinute);
-}
-
 /*
 *	函数名称:Pump_gear_app
 *	用途:设置水泵档位
@@ -77,98 +73,39 @@ void PUMP_APP_entry(void *parameter)
     while (1)
     {
         // 循环泵的档位控制逻辑
-        if (SCHED_ON(aliot_data.CirculationPump) == 1 && aliot_data.Change_Water.ChangeWater !=1 &&
+        if (sched_module_should_run(&aliot_data, SCHED_MOD_CIRCULATION,
+                RTC_ctrl.GetTime.Hours, RTC_ctrl.GetTime.Minutes,
+                Week[RTC_ctrl.GetDate.WeekDay])
+            && aliot_data.Change_Water.ChangeWater !=1 &&
             aliot_data.Rinse.RinsePump !=1 && g_action_lock == 0)
-        { // 判断日期匹配
-            if (aliot_data.CirculationPump.days_mask & Week[RTC_ctrl.GetDate.WeekDay])
-            { // 判断时间
-                if (isTimeInRange(RTC_ctrl.GetTime.Hours, RTC_ctrl.GetTime.Minutes,
-                                  &aliot_data.CirculationPump))
-                { // 判断是否在规定时间
-										if (aliot_data.Lack_water && CGQ1_duration > 5)
-										{
-			//								rt_kprintf("1111111r\n");
-												Pump_gear_app(Circulating_pump, 0); // 缺水时关闭循环泵
-										}
-										else
-										{
-			//								rt_kprintf("2222222\n");
-												Pump_gear_app(Circulating_pump, SCHED_GEAR(aliot_data.CirculationPump)); // 开循环泵
-										}
-                }
-                else
-                {
-			//						rt_kprintf("3333333\n");
-                    Pump_gear_app(Circulating_pump, 0); // 关闭循环泵
-                }
+        { // 判断是否在规定时间
+            if (aliot_data.Lack_water && CGQ1_duration > 5)
+            {
+                Pump_gear_app(Circulating_pump, 0); // 缺水时关闭循环泵
             }
             else
             {
-			//					rt_kprintf("4444444\n");
-									Pump_gear_app(Circulating_pump, 0); // 关闭循环泵
-            }
-        }
-        else
-        {
-            /* 持锁(反冲洗/换水进行中)时,PUMP_APP 完全不碰循环泵,交给动作自己控制 */
-            if (aliot_data.Change_Water.ChangeWater !=1 && aliot_data.Rinse.RinsePump !=1
-                && g_action_lock == 0)
-            {
-			//				rt_kprintf("5555555\n");
-                Pump_gear_app(Circulating_pump, 0); // 关闭循环泵
+                Pump_gear_app(Circulating_pump, sched_mod_gear(&aliot_data, SCHED_MOD_CIRCULATION)); // 开循环泵
             }
         }
         // 造浪泵的档位控制逻辑
-        if (SCHED_ON(aliot_data.WavePump) == 1 && aliot_data.Change_Water.ChangeWater !=1 &&
+        if (sched_module_should_run(&aliot_data, SCHED_MOD_WAVEPUMP,
+                RTC_ctrl.GetTime.Hours, RTC_ctrl.GetTime.Minutes,
+                Week[RTC_ctrl.GetDate.WeekDay])
+            && aliot_data.Change_Water.ChangeWater !=1 &&
             aliot_data.Rinse.RinsePump !=1
 #ifdef SYS_TYPE_FRESH_CUBE
 				&& g_action_lock == 0
 #endif
 				)
-        { // 判断日期匹配
-            if (aliot_data.WavePump.days_mask & Week[RTC_ctrl.GetDate.WeekDay])
-            { // 判断时间
-                if (isTimeInRange(RTC_ctrl.GetTime.Hours, RTC_ctrl.GetTime.Minutes, 
-																	&aliot_data.WavePump))
-                { // 判断是否在规定时间 //aliot_data.Filter_water
-                    if (aliot_data.Filter_water && CGQ1_duration > 5)
-										{
-								//		rt_kprintf("66666666\n");
-                        Pump_gear_app(Wave_pump, 0); // 缺水时关闭造浪泵
-						
-										}
-                    else
-										{
-							//		rt_kprintf("7777777\n");		
-                        Pump_gear_app(Wave_pump, SCHED_GEAR(aliot_data.WavePump)); // 开造浪泵
-						
-										}
-                }
-                else
-                {
-	//				rt_kprintf("8888888\n");
-                    Pump_gear_app(Wave_pump, 0); // 关闭造浪泵
-					
-                }
+        { // 判断是否在规定时间
+            if (aliot_data.Filter_water && CGQ1_duration > 5)
+            {
+                Pump_gear_app(Wave_pump, 0); // 缺水时关闭造浪泵
             }
             else
             {
-	//			rt_kprintf("999999\n");
-                Pump_gear_app(Wave_pump, 0); // 关闭造浪泵
-				
-            }
-        }
-        else
-        {
-            if (aliot_data.Change_Water.ChangeWater !=1 && aliot_data.Rinse.RinsePump !=1
-#ifdef SYS_TYPE_FRESH_CUBE
-				&& g_action_lock == 0
-#endif	
-						)
-            {
-	//			rt_kprintf("101010101\n");
-                Pump_gear_app(Wave_pump, 0); // 关闭造浪泵
-				
+                Pump_gear_app(Wave_pump, sched_mod_gear(&aliot_data, SCHED_MOD_WAVEPUMP)); // 开造浪泵
             }
         }
         rt_thread_mdelay(1000);

@@ -117,13 +117,13 @@ static pump_seq_fsm_t g_pump_fsm = {0};
                  extern void pump1(uint16_t power);
                  /* 根据阿里云数据中的档位设置功率 */
                  uint16_t power = 500;  /* 默认功率 */
-                 if (SCHED_GEAR(aliot_data.CirculationPump) > 0) {
-                     power = SCHED_GEAR(aliot_data.CirculationPump) * 100;
+                 if (sched_mod_gear(&aliot_data, SCHED_MOD_CIRCULATION) > 0) {
+                     power = sched_mod_gear(&aliot_data, SCHED_MOD_CIRCULATION) * 100;
                  }
                  pump1(power);
                  fsm->step = PUMP_START_STEP2;
                  rt_kprintf("[PUMP_SEQ] Pump ON (gear=%d, power=%d)\r\n", 
-                            SCHED_GEAR(aliot_data.CirculationPump), power);
+                            sched_mod_gear(&aliot_data, SCHED_MOD_CIRCULATION), power);
              }
              /* 未到期则直接返回，不阻塞 */
              break;

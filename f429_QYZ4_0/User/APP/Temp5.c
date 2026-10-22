@@ -15,26 +15,16 @@
 static uint8_t Week[8] = {0x00,0x01,0x02,0x04,0x08,0x10,0x20,0x40};
 						//  0     1    2    3    4    5    6     日
 
-static int isTimeInRange(int currentHour, int currentMinute, const SchedModule *module) {
-return sched_module_in_range(module, currentHour, currentMinute);
-}
-
 void Temp5_entry(void *parameter){
 //	RTC_ctrl.GetDate.WeekDay;
 	while(1){
-		if(SCHED_ON(aliot_data.Temp5) == 1){			//判断总开关
-			if(aliot_data.Temp5.days_mask & Week[RTC_ctrl.GetDate.WeekDay]){		//判断星期
-				if(isTimeInRange(RTC_ctrl.GetTime.Hours,RTC_ctrl.GetTime.Minutes,&aliot_data.Temp5)){	//判断是否在规定时间
-					OPEN_Temp5;		//打开Temp5
-				}else{
-					CLOSE_Temp5;		//关闭Temp5
-				}
+		if(sched_module_should_run(&aliot_data, SCHED_MOD_TEMP5,
+				RTC_ctrl.GetTime.Hours, RTC_ctrl.GetTime.Minutes,
+				Week[RTC_ctrl.GetDate.WeekDay])){
+				OPEN_Temp5;		//打开Temp5
 			}else{
 				CLOSE_Temp5;		//关闭Temp5
 			}
-		}else{
-			CLOSE_Temp5;		//关闭Temp5
-		}
 		rt_thread_mdelay(1000);
 	}
 }

@@ -15,29 +15,19 @@
 static uint8_t Week[8] = {0x00,0x01,0x02,0x04,0x08,0x10,0x20,0x40};
 						//  0     1    2    3    4    5    6     日
 
-static int isTimeInRange(int currentHour, int currentMinute, const SchedModule *module) {
-return sched_module_in_range(module, currentHour, currentMinute);
-}
-
 void Feed_entry(void *parameter){
 //	RTC_ctrl.GetDate.WeekDay;
 	while(1){
 		static uint8_t last_Feed_state = 0;  // 0: 上次关闭, 1: 上次开启
-		if(SCHED_ON(aliot_data.Feed) == 1){			//判断总开关
-			if(aliot_data.Feed.days_mask & Week[RTC_ctrl.GetDate.WeekDay]){		//判断星期
-				if(isTimeInRange(RTC_ctrl.GetTime.Hours,RTC_ctrl.GetTime.Minutes,&aliot_data.Feed)){	//判断是否在规定时间
-					OPEN_Feed;		//打开喂食器
-				}else{
-					CLOSE_Feed;		//关闭喂食器
-				}
+		if(sched_module_should_run(&aliot_data, SCHED_MOD_FEED,
+				RTC_ctrl.GetTime.Hours, RTC_ctrl.GetTime.Minutes,
+				Week[RTC_ctrl.GetDate.WeekDay])){
+				OPEN_Feed;		//打开喂食器
 			}else{
 				CLOSE_Feed;		//关闭喂食器
-			}
-		}else{
-			CLOSE_Feed;		//关闭喂食器
-		}        // ========= 喂食器开启触发循环泵保护 10 分钟 =========
+			}        // ========= 喂食器开启触发循环泵保护 10 分钟 =========
         // 当前喂食器总开关状态（只看开关位，不看时间掩码）
-        uint8_t current_Feed_state = SCHED_ON(aliot_data.Feed) ? 1 : 0;
+        uint8_t current_Feed_state = sched_mod_on(&aliot_data, SCHED_MOD_FEED) ? 1 : 0;
 
         // 从“关”变为“开”的瞬间触发
         if (last_Feed_state == 0 && current_Feed_state == 1)

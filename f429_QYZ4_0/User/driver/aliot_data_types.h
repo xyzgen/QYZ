@@ -6,17 +6,19 @@
  *          逻辑可以在主机侧(x86 gcc)编译并做单元测试 —— 迁移逻辑最容易出错,
  *          必须能被自动化验证.
  *
- *          V4 结构体布局(乙版: 每模块 5 段时间窗):
- *            - 每个执行模块 = 一个 SchedModule(22 字节): 星期掩码 + 开关/档位 + 5 段起止分钟
- *            - 只保留有执行者的 6 个模块: Germicidal / Temp5 / Temp6 /
- *              CirculationPump / WavePump / Feed
- *            - 砍掉 time_param_2..5 之外的冗余: 设备端原本只消费 tp_1, 现在 5 段全部消费
- *          对外(云端)物模型层一个字节没动: 下发格式、属性名、条数、类型全部不变,
- *          云端"格式不改, 改内容"(开始下发 5 段的值).
+ *          V4 结构体布局(5 段版, 每段 32 bit 打包):
+ *            每段(窗口)一个 uint32:
+ *              bit0-10   起始分钟 0-1439
+ *              bit11-21  结束分钟 0-1439
+ *              bit22-24  段级档位 0-7   (云端尚未下发段级档位, 0 = 跟随模块级)
+ *              bit25-31  段级星期掩码 bit0-6, 0 = 该段无效(一天都不执行)
+ *            每段自带"开关/星期/档位", 所以清掉某一段不会牵连别的段.
+ *            模块级只留两样东西, 6 个模块共 24 bit 打包进 1 个 uint32:
+ *              bit0-3   每个模块 4 bit: bit0 总开关, bit1-3 模块级档位
+ *            窗口判定: 闭区间 [start, end]; start==end 是空窗口; start>end 解析层拒绝.
  *
- *          为什么 days_mask 只存一份: 云端一个策略对象里只有**一个** days_mask
- *          和 5 个 time_param, 所以星期掩码对 5 段统一生效; 若每段各存一份,
- *          另外 4 份永远是死数据, 还多占 4 字节/模块.
+ *          对外(云端)物模型层一个字节没动: 下发格式、属性名、条数、类型全部不变.
+ *          外部仍是 12 bit 打包(start | end<<12), 内部解成 11 bit 存, 回执时重新打包.
  ******************************************************************************
  */
 #ifndef __ALIOT_DATA_TYPES_H
@@ -31,6 +33,34 @@ extern "C" {
 
 /* 每个模块支持的时间窗数量(云端 time_param_1..5) */
 #define SCHED_WINDOW_COUNT 5
+/* 有执行者的模块数 */
+#define SCHED_MOD_COUNT    6
+
+/* 模块索引 */
+#define SCHED_MOD_GERMICIDAL   0
+#define SCHED_MOD_TEMP5       1
+#define SCHED_MOD_TEMP6       2
+#define SCHED_MOD_CIRCULATION 3
+#define SCHED_MOD_WAVEPUMP    4
+#define SCHED_MOD_FEED        5
+
+/* ---- 段(窗口)字位分配: start(11) | end(11) | gear(3) | days(7) = 32 bit ---- */
+#define SCHED_WIN_START_SHIFT   0
+#define SCHED_WIN_START_MASK    0x7FFU
+#define SCHED_WIN_END_SHIFT     11
+#define SCHED_WIN_END_MASK      0x7FFU
+#define SCHED_WIN_GEAR_SHIFT    22
+#define SCHED_WIN_GEAR_MASK     0x7U
+#define SCHED_WIN_DAYS_SHIFT    25
+#define SCHED_WIN_DAYS_MASK     0x7FU
+
+/* ---- 模块级 flags: 每模块 4 bit (bit0 总开关, bit1-3 模块级档位) ---- */
+#define SCHED_MF_ON_SHIFT       0
+#define SCHED_MF_GEAR_SHIFT     1
+#define SCHED_MF_GEAR_MASK      0x7U
+#define SCHED_MF_PER_MOD        4
+/* 6 个模块 x 4 bit = 24 bit, 高 8 bit 是预留位(脏数据要在 sanitize 里清掉) */
+#define SCHED_MF_ALL_MASK       0x00FFFFFFU
 
 /* 换水数据 */
 struct Change_Water_Data {
@@ -45,85 +75,16 @@ struct Rinse_Data {
   uint32_t Rinse_Time; // 手动反冲洗运行时间（秒），B/C分支使用
 };
 
-/* ---------------------------------------------------------------------------
- * 调度模块: 星期掩码 + 开关/档位 + 5 段时间窗
- *   days_mask : bit0-6 星期(Week[8] 掩码表), bit7 不用, 对 5 段统一生效
- *   flags     : bit0 总开关 | bit1-3 档位(0-7) | bit4-7 预留
- *   start_min : 各段起始分钟 0-1439
- *   end_min   : 各段结束分钟 0-1439
- *   约定: 某段 start_min == end_min 表示"空窗口"(不下发/已清除), 执行层不动作
- * ------------------------------------------------------------------------- */
+/* 一个模块的 5 段窗口, 每段 32 bit */
 typedef struct {
-	uint8_t  days_mask;
-	uint8_t  flags;
-	uint16_t start_min[SCHED_WINDOW_COUNT];
-	uint16_t end_min[SCHED_WINDOW_COUNT];
+	uint32_t win[SCHED_WINDOW_COUNT];
 } SchedModule;
-
-/* 读开关 */
-#define SCHED_ON(S)          (((S).flags & SCHED_FLAG_ON) ? 1 : 0)
-/* 读档位(0-7) */
-#define SCHED_GEAR(S)        ((uint8_t)(((S).flags >> SCHED_FLAG_GEAR_SHIFT) & SCHED_FLAG_GEAR_MASK))
-/* 写开关 */
-#define SCHED_SET_ON(S, v)                                                   \
-	do {                                                                       \
-		if (v) {                                                               \
-			(S).flags |= SCHED_FLAG_ON;                                         \
-		} else {                                                               \
-			(S).flags = (uint8_t)((S).flags & (uint8_t)(~SCHED_FLAG_ON));       \
-		}                                                                      \
-	} while (0)
-/* 写档位 */
-#define SCHED_SET_GEAR(S, g)                                                  \
-	do {                                                                       \
-		(S).flags = (uint8_t)(((S).flags & (uint8_t)(~SCHED_FLAG_GEAR_MASK))   \
-			| (uint8_t)(((g) << SCHED_FLAG_GEAR_SHIFT) & SCHED_FLAG_GEAR_MASK)); \
-	} while (0)
-
-#define SCHED_FLAG_ON          0x01U
-#define SCHED_FLAG_GEAR_SHIFT  1
-#define SCHED_FLAG_GEAR_MASK   0x07U
-
-
-/* ---------------------------------------------------------------------------
- * 调度窗口判定(开始+时长语义), 全工程只此一份
- *   时长   = (end_min - start_min + 1440) % 1440
- *   时长==0 -> 空窗口(未下发/已清除/起止相同), 跳过
- *   end < start -> 跨午夜, 时长自动跨到次日, 单段即可表达 22:00-06:00
- *   窗口是 [start, start+时长) 半开区间; 5 段任一命中即动作
- * ------------------------------------------------------------------------- */
-static inline uint8_t sched_module_in_range(const SchedModule *m, int hour, int minute)
-{
-	int now = hour * 60 + minute;
-	uint8_t i;
-
-	if (m == 0) {
-		return 0U;
-	}
-	for (i = 0; i < SCHED_WINDOW_COUNT; i++) {
-		int duration = ((int)m->end_min[i] - (int)m->start_min[i] + 1440) % 1440;
-		int since;
-
-		if (duration == 0) {
-			continue;		/* 空窗口 */
-		}
-		since = (now - (int)m->start_min[i] + 1440) % 1440;
-		if (since < duration) {
-			return 1U;
-		}
-	}
-	return 0U;
-}
 
 struct Aliot_data {
   long long serverSendTime;                    // 阿里云时间戳
   uint8_t WorkMode;                            // 工作模式
-  SchedModule Germicidal;                      // 杀菌灯
-  SchedModule Temp5;                          // Temp5
-  SchedModule Temp6;                          // Temp6
-  SchedModule CirculationPump;                // 循环泵(档位在 flags bit1-3)
-  SchedModule WavePump;                       // 造浪泵(档位在 flags bit1-3)
-  SchedModule Feed;                           // 喂食
+  SchedModule modules[SCHED_MOD_COUNT];        // 6 个模块 × 5 段 × 4B = 120
+  uint32_t module_flags;                       // 模块级: 每模块 4 bit(总开关+模块档位)
   struct Change_Water_Data Change_Water;       // 换水
   struct Rinse_Data Rinse;                     // 反冲
   uint8_t DrainageCmd; // 排污命令（0=无动作, 1=关循环泵+关回水阀,
@@ -139,6 +100,140 @@ struct Aliot_data {
   int Targetsalinity;   // 目标盐度
 	uint8_t Once_Rinse;      // 一次性冲洗（只开冲洗泵，不开排污、不关循环泵），App 点击即触发一次
 };
+
+/* ==========================================================================
+ * 访问器(全工程只此一份)
+ * ========================================================================== */
+
+static inline uint32_t sched_win_make(uint16_t start_min, uint16_t end_min, uint8_t gear, uint8_t days)
+{
+	return ((uint32_t)start_min & SCHED_WIN_START_MASK)
+		 | (((uint32_t)end_min & SCHED_WIN_END_MASK) << SCHED_WIN_END_SHIFT)
+		 | (((uint32_t)gear & SCHED_WIN_GEAR_MASK) << SCHED_WIN_GEAR_SHIFT)
+		 | (((uint32_t)days & SCHED_WIN_DAYS_MASK) << SCHED_WIN_DAYS_SHIFT);
+}
+
+static inline uint16_t sched_win_start(uint32_t w)
+{
+	return (uint16_t)((w >> SCHED_WIN_START_SHIFT) & SCHED_WIN_START_MASK);
+}
+
+static inline uint16_t sched_win_end(uint32_t w)
+{
+	return (uint16_t)((w >> SCHED_WIN_END_SHIFT) & SCHED_WIN_END_MASK);
+}
+
+static inline uint8_t sched_win_gear(uint32_t w)
+{
+	return (uint8_t)((w >> SCHED_WIN_GEAR_SHIFT) & SCHED_WIN_GEAR_MASK);
+}
+
+static inline uint8_t sched_win_days(uint32_t w)
+{
+	return (uint8_t)((w >> SCHED_WIN_DAYS_SHIFT) & SCHED_WIN_DAYS_MASK);
+}
+
+/* 模块级: 总开关 */
+static inline uint8_t sched_mod_on(const struct Aliot_data *d, uint8_t mod)
+{
+	uint32_t shift = (uint32_t)mod * SCHED_MF_PER_MOD;
+
+	if (d == 0 || mod >= SCHED_MOD_COUNT) {
+		return 0U;
+	}
+	return (uint8_t)((d->module_flags >> shift) & 0x1U);
+}
+
+static inline void sched_mod_set_on(struct Aliot_data *d, uint8_t mod, uint8_t on)
+{
+	uint32_t shift = (uint32_t)mod * SCHED_MF_PER_MOD;
+	uint32_t bit;
+
+	if (d == 0 || mod >= SCHED_MOD_COUNT) {
+		return;
+	}
+	bit = 1UL << (shift + SCHED_MF_ON_SHIFT);
+	if (on) {
+		d->module_flags |= bit;
+	} else {
+		d->module_flags &= ~bit;
+	}
+}
+
+/* 模块级: 模块档位(云端只有一个 Pump_gear/wave_gear, 解析时同步写进 5 段的 gear 位) */
+static inline uint8_t sched_mod_gear(const struct Aliot_data *d, uint8_t mod)
+{
+	uint32_t shift = (uint32_t)mod * SCHED_MF_PER_MOD;
+
+	if (d == 0 || mod >= SCHED_MOD_COUNT) {
+		return 0U;
+	}
+	return (uint8_t)((d->module_flags >> (shift + SCHED_MF_GEAR_SHIFT)) & SCHED_MF_GEAR_MASK);
+}
+
+static inline void sched_mod_set_gear(struct Aliot_data *d, uint8_t mod, uint8_t gear)
+{
+	uint32_t shift;
+	uint32_t mask;
+	uint8_t i;
+
+	if (d == 0 || mod >= SCHED_MOD_COUNT) {
+		return;
+	}
+	shift = (uint32_t)mod * SCHED_MF_PER_MOD;
+	mask = (uint32_t)SCHED_MF_GEAR_MASK << (shift + SCHED_MF_GEAR_SHIFT);
+	d->module_flags = (d->module_flags & ~mask)
+			| (((uint32_t)gear & SCHED_MF_GEAR_MASK) << (shift + SCHED_MF_GEAR_SHIFT));
+	/* 段级 gear 位跟着模块级走.
+	 * 云端目前只有一个模块级档位(Pump_gear/wave_gear), 段级 gear 是空位;
+	 * 这里保持两处一致, 以后云端真下发段级档位时, 段里已经有一致的初值,
+	 * 不会出现"模块显示 3 档、段里存 0 档"这种自相矛盾的状态. */
+	for (i = 0; i < SCHED_WINDOW_COUNT; i++) {
+		uint32_t w = d->modules[mod].win[i];
+
+		w = (w & ~((uint32_t)SCHED_WIN_GEAR_MASK << SCHED_WIN_GEAR_SHIFT))
+			| (((uint32_t)gear & SCHED_WIN_GEAR_MASK) << SCHED_WIN_GEAR_SHIFT);
+		d->modules[mod].win[i] = w;
+	}
+}
+
+/* ---------------------------------------------------------------------------
+ * 窗口判定(闭区间, 与 V3 量产逐分钟一致)
+ *   段有效 = 段星期掩码 != 0 (一天都没选 = 该段关) 且 start != end (零长度)
+ *   命中   = 该段星期掩码命中今天 且 now 在 [start, end] 内
+ *   5 段任一命中即动作
+ * ------------------------------------------------------------------------- */
+static inline uint8_t sched_module_should_run(const struct Aliot_data *d, uint8_t mod,
+											   int hour, int minute, uint8_t weekday_mask)
+{
+	int now = hour * 60 + minute;
+	uint8_t i;
+
+	if (d == 0 || mod >= SCHED_MOD_COUNT) {
+		return 0U;
+	}
+	if (sched_mod_on(d, mod) == 0U) {
+		return 0U;
+	}
+	for (i = 0; i < SCHED_WINDOW_COUNT; i++) {
+		uint32_t w = d->modules[mod].win[i];
+		uint8_t days = sched_win_days(w);
+
+		if (days == 0U) {
+			continue;					/* 该段无效(星期一天都没选) */
+		}
+		if ((days & weekday_mask) == 0U) {
+			continue;					/* 今天不在该段的星期里 */
+		}
+		if (sched_win_start(w) == sched_win_end(w)) {
+			continue;					/* 零长度窗口 */
+		}
+		if (now >= (int)sched_win_start(w) && now <= (int)sched_win_end(w)) {
+			return 1U;
+		}
+	}
+	return 0U;
+}
 
 #ifdef __cplusplus
 }

@@ -641,9 +641,9 @@ uint8_t start_flag = 0;
 					start_flag = 1;
 					g_action_lock = 1U;
 					// 保存当前循环泵状态
-					if (SCHED_ON(aliot_data.CirculationPump) == 1) {
+					if (sched_mod_on(&aliot_data, SCHED_MOD_CIRCULATION)) {
 						saved_cir_pump_enabled = 1;
-						saved_cir_pump_gear = SCHED_GEAR(aliot_data.CirculationPump);
+						saved_cir_pump_gear = sched_mod_gear(&aliot_data, SCHED_MOD_CIRCULATION);
 					} else {
 						saved_cir_pump_enabled = 0;
 						saved_cir_pump_gear = 0;
