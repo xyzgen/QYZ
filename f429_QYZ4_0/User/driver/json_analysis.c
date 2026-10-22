@@ -128,13 +128,8 @@ static uint8_t parse_strategy_object(cJSON *strategy, const char *tag, struct St
 						tag, g_strategy_time_name[i], (unsigned)start_min, (unsigned)end_min);
 			continue;
 		}
-		if (start_min > end_min) {
-			/* 起始 > 结束: 分钟区间恒假 -> 永不执行. 这样的窗口无论如何都是错的,
-			 * 解析层直接拒绝, 不让用户拿到"设置成功但不动". */
-			rt_kprintf("[JSON] %s.%s rejected: start(%u) > end(%u), window can never match\r\n",
-						tag, g_strategy_time_name[i], (unsigned)start_min, (unsigned)end_min);
-			continue;
-		}
+		/* start > end 现在是合法的跨午夜窗口: 时长 = (end-start+1440)%1440,
+		 * 执行层按"开始+时长"判定, 单段就能表达 22:00-06:00, 不需要拆两段. */
 		/* value == 0 -> 空窗口(0/0), 执行层 start==end 兜底 -> 不动作.
 		 * 注意: 5 段必须能被单独清除, 所以这里接受 0 而不是拒绝. */
 		out->has_window[i] = 1;

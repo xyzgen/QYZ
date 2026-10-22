@@ -16,20 +16,10 @@ static uint8_t Week[8] = {0x00,0x01,0x02,0x04,0x08,0x10,0x20,0x40};
 						//  0     1    2    3    4    5    6     日
 
 static int isTimeInRange(int currentHour, int currentMinute, const SchedModule *module) {
-int now = currentHour * 60 + currentMinute;
-uint8_t i;
-/* 5 段任一命中即动作: 同一执行器的多段时间窗, 段与段之间没有优先级,
-   重叠也只是"开"这一个动作. 某段 start==end 表示空窗口(未下发/已清除), 跳过. */
-for (i = 0; i < SCHED_WINDOW_COUNT; i++) {
-if (module->start_min[i] == module->end_min[i]) {
-continue;
+return sched_module_in_range(module, currentHour, currentMinute);
 }
-if (now >= (int)module->start_min[i] && now <= (int)module->end_min[i]) {
-return 1;
-}
-}
-return 0;
-}void Feed_entry(void *parameter){
+
+void Feed_entry(void *parameter){
 //	RTC_ctrl.GetDate.WeekDay;
 	while(1){
 		static uint8_t last_Feed_state = 0;  // 0: 上次关闭, 1: 上次开启

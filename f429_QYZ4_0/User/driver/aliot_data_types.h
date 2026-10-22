@@ -84,6 +84,37 @@ typedef struct {
 #define SCHED_FLAG_GEAR_SHIFT  1
 #define SCHED_FLAG_GEAR_MASK   0x07U
 
+
+/* ---------------------------------------------------------------------------
+ * 调度窗口判定(开始+时长语义), 全工程只此一份
+ *   时长   = (end_min - start_min + 1440) % 1440
+ *   时长==0 -> 空窗口(未下发/已清除/起止相同), 跳过
+ *   end < start -> 跨午夜, 时长自动跨到次日, 单段即可表达 22:00-06:00
+ *   窗口是 [start, start+时长) 半开区间; 5 段任一命中即动作
+ * ------------------------------------------------------------------------- */
+static inline uint8_t sched_module_in_range(const SchedModule *m, int hour, int minute)
+{
+	int now = hour * 60 + minute;
+	uint8_t i;
+
+	if (m == 0) {
+		return 0U;
+	}
+	for (i = 0; i < SCHED_WINDOW_COUNT; i++) {
+		int duration = ((int)m->end_min[i] - (int)m->start_min[i] + 1440) % 1440;
+		int since;
+
+		if (duration == 0) {
+			continue;		/* 空窗口 */
+		}
+		since = (now - (int)m->start_min[i] + 1440) % 1440;
+		if (since < duration) {
+			return 1U;
+		}
+	}
+	return 0U;
+}
+
 struct Aliot_data {
   long long serverSendTime;                    // 阿里云时间戳
   uint8_t WorkMode;                            // 工作模式

@@ -239,7 +239,8 @@ static inline uint8_t aliot_time_param_out_of_range(uint32_t time_param)
 		}                                                              \
 	} while (0)
 
-/* 调度模块兜底: 分钟越界(脏数据)归零; start>end 也归零.
+/* 调度模块兜底: 分钟越界(脏数据)归零.
+ * 注意: start > end 现在是合法的跨午夜窗口, 不能归零!
  * 归零后 start==end, 执行层按"空窗口"跳过 -> 与"非法下发被拒"的结论一致.
  * flags 只保留 bit0(开关) + bit1-3(档位), bit4-7 是预留位, 脏数据要清掉. */
 static inline void aliot_store_sanitize_module(SchedModule *m)
@@ -257,10 +258,6 @@ static inline void aliot_store_sanitize_module(SchedModule *m)
 			m->start_min[i] = 0U;
 		}
 		if (m->end_min[i] > ALIOT_STORE_MINUTE_MAX) {
-			m->end_min[i] = 0U;
-		}
-		if (m->start_min[i] > m->end_min[i]) {
-			m->start_min[i] = 0U;
 			m->end_min[i] = 0U;
 		}
 	}
