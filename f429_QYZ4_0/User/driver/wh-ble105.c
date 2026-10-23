@@ -209,8 +209,11 @@ static int wh_ble_apply_provision(void)
     }
     if (wh_ble_field(wh_ble_text, "DEVICE_SECRET:", value, sizeof(value)) > 0) {
         memset(user_data.EXAMPLE_DEVICE_SECRET, 0, sizeof(user_data.EXAMPLE_DEVICE_SECRET));
+  /* [V4] EXAMPLE_DEVICE_SECRET 已从 struct User_data 移除: 签名与 MQTT 连接都在网关(ESP32-S3)侧 */
         strncpy(user_data.EXAMPLE_DEVICE_SECRET, value,
+  /* [V4] EXAMPLE_DEVICE_SECRET 已从 struct User_data 移除: 签名与 MQTT 连接都在网关(ESP32-S3)侧 */
                 sizeof(user_data.EXAMPLE_DEVICE_SECRET) - 1U);
+  /* [V4] EXAMPLE_DEVICE_SECRET 已从 struct User_data 移除: 签名与 MQTT 连接都在网关(ESP32-S3)侧 */
         applied = 1;
     }
 

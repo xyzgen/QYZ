@@ -131,7 +131,6 @@ int main(void)
 	rt_kprintf("WIFI_PASSWORD : %s\r\n",user_data.WIFI_PASSWORD);
 	rt_kprintf("EXAMPLE_PRODUCT_KEY : %s\r\n",user_data.EXAMPLE_PRODUCT_KEY);
 	rt_kprintf("EXAMPLE_DEVICE_NAME : %s\r\n",user_data.EXAMPLE_DEVICE_NAME);
-	rt_kprintf("EXAMPLE_DEVICE_SECRET : %s\r\n",user_data.EXAMPLE_DEVICE_SECRET);
 	rt_kprintf("Hardware_Mode : %x\r\n",Hardware_Mode);
 	Hardware_Mode |= HAL_GPIO_ReadPin(KEY1_GPIO_Port,KEY1_Pin);
 	Hardware_Mode |= HAL_GPIO_ReadPin(KEY2_GPIO_Port,KEY2_Pin) << 1;

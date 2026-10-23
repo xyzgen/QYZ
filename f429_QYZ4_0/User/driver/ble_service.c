@@ -175,12 +175,9 @@ static void ble_on_cloud_config(const uint8_t *json, uint16_t length)
         strncpy(user_data.EXAMPLE_PRODUCT_KEY, item->valuestring,
                 sizeof(user_data.EXAMPLE_PRODUCT_KEY) - 1U);
     }
-    item = cJSON_GetObjectItem(root, "device_secret");
-    if (item != RT_NULL && cJSON_IsString(item) && item->valuestring != RT_NULL) {
-        memset(user_data.EXAMPLE_DEVICE_SECRET, 0, sizeof(user_data.EXAMPLE_DEVICE_SECRET));
-        strncpy(user_data.EXAMPLE_DEVICE_SECRET, item->valuestring,
-                sizeof(user_data.EXAMPLE_DEVICE_SECRET) - 1U);
-    }
+    /* ★ 不再接收 device_secret: 云端连接与签名都在网关(ESP32-S3)侧,
+     *   STM32 只需要 product_key + device_name 来拼 topic.
+     *   网关就算发过来了也直接忽略 —— 不落 RAM, 更不落 Flash. */
     cJSON_Delete(root);
 
     save_connect_data(&user_data);

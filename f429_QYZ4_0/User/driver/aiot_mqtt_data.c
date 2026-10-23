@@ -12,12 +12,15 @@
  * OTA 完系统重启,此值自动失效,无需主动清 */
 volatile uint8_t g_ota_in_progress = 0;
 
-#define MQTT_PROPERTY           		"/sys/a1PTNk56P33/%s/thing/event/property/post"		//设备属性上报
-#define MQTT_OTA_VERSION_REPORT			"/ota/device/inform/a1PTNk56P33/%s"					//设备版本上报
-#define MQTT_OTA_PROGRESS					"/ota/device/progress/a1PTNk56P33/%s"				//OTA升级进度上报
-#define MQTT_OTA_MESSAGE					"/sys/a1PTNk56P33/%s/thing/ota/firmware/get"		//设备请求OTA升级包信息
-#define MQTT_OTA_DOWNLOAD					"/sys/a1PTNk56P33/%s/thing/file/download"			//设备请求下载文件分片
-#define MQTT_GET_NTP						"/ext/ntp/a1PTNk56P33/%s/request"					//获取系统时间
+/* ★ topic 里的产品键/设备名都是运行时值:
+   网关(ESP32-S3)用 BLE 下发的三元组连阿里云, 并把**设备标识**同步过来;
+   这里只拼 topic, 不再持有 secret. 第一个 %%s = product_key, 第二个 %%s = device_name */
+#define MQTT_PROPERTY           		"/sys/%s/%s/thing/event/property/post"		//设备属性上报
+#define MQTT_OTA_VERSION_REPORT			"/ota/device/inform/%s/%s"					//设备版本上报
+#define MQTT_OTA_PROGRESS					"/ota/device/progress/%s/%s"				//OTA升级进度上报
+#define MQTT_OTA_MESSAGE					"/sys/%s/%s/thing/ota/firmware/get"		//设备请求OTA升级包信息
+#define MQTT_OTA_DOWNLOAD					"/sys/%s/%s/thing/file/download"			//设备请求下载文件分片
+#define MQTT_GET_NTP						"/ext/ntp/%s/%s/request"					//获取系统时间
 
 struct Aliot_mqtt_reception aliot_mqtt_reception;
 
@@ -405,7 +408,7 @@ void Aliyun_Property_Reported(const char *data){
 	if(connect_status == 1){
 		char Mqtt_topic[80] = {0};
 		char Mqtt_data[512] = {0};
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),MQTT_PROPERTY,user_data.EXAMPLE_DEVICE_NAME);
+		snprintf(Mqtt_topic,sizeof(Mqtt_topic),MQTT_PROPERTY,user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
 		snprintf(Mqtt_data,sizeof(Mqtt_data),"{\"method\":\"thing.event.property.post\",\"params\":%s,\"version\":\"1.0\"}",data);
 		rt_kprintf("%s\r\n",Mqtt_data);
 		
@@ -419,7 +422,7 @@ void Aliyun_version_Reported(char *data){
 	if(connect_status == 1){
 		char Mqtt_topic[80] = {0};
 		char Mqtt_data[512] = {0};
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),MQTT_OTA_VERSION_REPORT,user_data.EXAMPLE_DEVICE_NAME);
+		snprintf(Mqtt_topic,sizeof(Mqtt_topic),MQTT_OTA_VERSION_REPORT,user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
 		snprintf(Mqtt_data,sizeof(Mqtt_data),"{\"id\": \"123\",\"params\":{\"version\":\"%s\"}}",data);
 //		HAL_UART_Transmit(&huart1,(uint8_t*)Mqtt_data,strlen(Mqtt_data),1000);
 		
@@ -441,7 +444,7 @@ void Aliyun_Progress_Reported(int data){
 	if(connect_status == 1){
 		char Mqtt_topic[80] = {0};
 		char Mqtt_data[512] = {0};
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),MQTT_OTA_PROGRESS,user_data.EXAMPLE_DEVICE_NAME);
+		snprintf(Mqtt_topic,sizeof(Mqtt_topic),MQTT_OTA_PROGRESS,user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
 		snprintf(Mqtt_data,sizeof(Mqtt_data),"{\"params\":{\"step\":\"%d\"}}",data);
 //		HAL_UART_Transmit(&huart1,(uint8_t*)Mqtt_data,strlen(Mqtt_data),1000);
 		
@@ -454,7 +457,7 @@ void Aliyun_GET_OTA_DATA(void){
 	if(connect_status == 1){
 		char Mqtt_topic[80] = {0};
 		char Mqtt_data[512] = {0};
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),MQTT_OTA_MESSAGE,user_data.EXAMPLE_DEVICE_NAME);
+		snprintf(Mqtt_topic,sizeof(Mqtt_topic),MQTT_OTA_MESSAGE,user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
 		snprintf(Mqtt_data,sizeof(Mqtt_data),"{\"version\":\"1.0\",\"params\":{},\"method\":\"thing.ota.firmware.get\"}");
 //		HAL_UART_Transmit(&huart1,(uint8_t*)Mqtt_data,strlen(Mqtt_data),1000);
 
@@ -467,7 +470,7 @@ void Aliyun_OTA_Download_Reported(long streamId,long size,long offset){
 	if(connect_status == 1){
 		char Mqtt_topic[80] = {0};
 		char Mqtt_data[512] = {0};
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),MQTT_OTA_DOWNLOAD,user_data.EXAMPLE_DEVICE_NAME);
+		snprintf(Mqtt_topic,sizeof(Mqtt_topic),MQTT_OTA_DOWNLOAD,user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
 		snprintf(Mqtt_data,sizeof(Mqtt_data),"{\"version\":\"1.0\",\"params\":{\"fileInfo\":{\"streamId\":%ld,\"fileId\":1},\"fileBlock\":{\"size\":%ld,\"offset\":%ld}}}",streamId,size,offset);
 //		HAL_UART_Transmit(&huart1,(uint8_t*)Mqtt_data,strlen(Mqtt_data),1000);
 		
@@ -484,46 +487,46 @@ void Aliyun_Subscribe_OTA(void){
 		char Mqtt_topic[80] = {0};
 		
 /* 先取消息之前的订阅,避免订阅迁移超过长度限制 */
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),"/ota/device/upgrade/a1PTNk56P33/%s",user_data.EXAMPLE_DEVICE_NAME);
+		snprintf(Mqtt_topic,sizeof(Mqtt_topic),"/ota/device/upgrade/%s/%s",user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
 		esp32_s3_link_unsubscribe(Mqtt_topic);
 		rt_thread_mdelay(50);
 		
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),"/sys/a1PTNk56P33/%s/thing/file/download_reply",user_data.EXAMPLE_DEVICE_NAME);
+		snprintf(Mqtt_topic,sizeof(Mqtt_topic),"/sys/%s/%s/thing/file/download_reply",user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
 		esp32_s3_link_unsubscribe(Mqtt_topic);
 		rt_thread_mdelay(50);
 		
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),"/sys/a1PTNk56P33/%s/thing/ota/firmware/get_reply",user_data.EXAMPLE_DEVICE_NAME);
+		snprintf(Mqtt_topic,sizeof(Mqtt_topic),"/sys/%s/%s/thing/ota/firmware/get_reply",user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
 		esp32_s3_link_unsubscribe(Mqtt_topic);
 		rt_thread_mdelay(50);
 		
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),"/sys/a1PTNk56P33/%s/thing/service/property/set",user_data.EXAMPLE_DEVICE_NAME);
+		snprintf(Mqtt_topic,sizeof(Mqtt_topic),"/sys/%s/%s/thing/service/property/set",user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
 		esp32_s3_link_unsubscribe(Mqtt_topic);
 		rt_thread_mdelay(50);
 		
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),"/ext/ntp/a1PTNk56P33/%s/response",user_data.EXAMPLE_DEVICE_NAME);
+		snprintf(Mqtt_topic,sizeof(Mqtt_topic),"/ext/ntp/%s/%s/response",user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
 		esp32_s3_link_unsubscribe(Mqtt_topic);
 		rt_thread_mdelay(50);
 		
 /* 重新订阅 - 修复OTA接收问题:需要订阅 /ota/device/upgrade topic */
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),"/ota/device/upgrade/a1PTNk56P33/%s",user_data.EXAMPLE_DEVICE_NAME);
+		snprintf(Mqtt_topic,sizeof(Mqtt_topic),"/ota/device/upgrade/%s/%s",user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
 		esp32_s3_link_subscribe(Mqtt_topic,0);
 		rt_thread_mdelay(100);
 		
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),"/sys/a1PTNk56P33/%s/thing/file/download_reply",user_data.EXAMPLE_DEVICE_NAME);
+		snprintf(Mqtt_topic,sizeof(Mqtt_topic),"/sys/%s/%s/thing/file/download_reply",user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
 		esp32_s3_link_subscribe(Mqtt_topic,0);
 		rt_thread_mdelay(100);
 		
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),"/sys/a1PTNk56P33/%s/thing/ota/firmware/get_reply",user_data.EXAMPLE_DEVICE_NAME);
+		snprintf(Mqtt_topic,sizeof(Mqtt_topic),"/sys/%s/%s/thing/ota/firmware/get_reply",user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
 		esp32_s3_link_subscribe(Mqtt_topic,0);
 		rt_thread_mdelay(100);
 		
 /* 订阅物模型属性设置topic - 用于接收阿里云下发的设备控制命令 */
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),"/sys/a1PTNk56P33/%s/thing/service/property/set",user_data.EXAMPLE_DEVICE_NAME);
+		snprintf(Mqtt_topic,sizeof(Mqtt_topic),"/sys/%s/%s/thing/service/property/set",user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
 		esp32_s3_link_subscribe(Mqtt_topic,0);
 		rt_thread_mdelay(100);
 		
 /* 订阅NTP时间响应topic */
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),"/ext/ntp/a1PTNk56P33/%s/response",user_data.EXAMPLE_DEVICE_NAME);
+		snprintf(Mqtt_topic,sizeof(Mqtt_topic),"/ext/ntp/%s/%s/response",user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
 		esp32_s3_link_subscribe(Mqtt_topic,0);
 	}
 }
@@ -532,7 +535,7 @@ void Aliyun_GET_NTP(void){
 		char Mqtt_topic[80] = {0};
 		char Mqtt_data[100] = {0};
 		rt_thread_mdelay(50);
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),MQTT_GET_NTP,user_data.EXAMPLE_DEVICE_NAME);
+		snprintf(Mqtt_topic,sizeof(Mqtt_topic),MQTT_GET_NTP,user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
 		snprintf(Mqtt_data,sizeof(Mqtt_data),"{\"deviceSendTime\":\"1571724098000\"}");
 //		HAL_UART_Transmit(&huart1,(uint8_t*)Mqtt_data,strlen(Mqtt_data),1000);
 		

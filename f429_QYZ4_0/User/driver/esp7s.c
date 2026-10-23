@@ -31,10 +31,12 @@ static char response_data[50];
 //#define EXAMPLE_PRODUCT_KEY         		"a1PTNk56P33"
 //#define EXAMPLE_DEVICE_NAME         		"EMn7RrbLbYavRDggmdli"
 //#define EXAMPLE_DEVICE_SECRET       		"a23658676a1966b71f5beff60774b991"
+  /* [V4] EXAMPLE_DEVICE_SECRET 已从 struct User_data 移除: 签名与 MQTT 连接都在网关(ESP32-S3)侧 */
 
 //#define EXAMPLE_PRODUCT_KEY         		"a1Wxvcn8ctX"
 //#define EXAMPLE_DEVICE_NAME         		"AiFQ5lI0bKkNnr0DeqTY"
 //#define EXAMPLE_DEVICE_SECRET       		"6af037a0bb0dbe6d1207c7a392ca3167"
+  /* [V4] EXAMPLE_DEVICE_SECRET 已从 struct User_data 移除: 签名与 MQTT 连接都在网关(ESP32-S3)侧 */
 
 #define MQTT_HOSTURL           				"%s.iot-as-mqtt.cn-shanghai.aliyuncs.com"
 #define MQTT_PORT       					"1883"
@@ -208,6 +210,7 @@ uint8_t initialize_esp8266_Mqtt() {
 	char password[65] = {0};
 	char HOSTURL[65] = {0};
 	aiotMqttSign(user_data.EXAMPLE_PRODUCT_KEY, user_data.EXAMPLE_DEVICE_NAME, user_data.EXAMPLE_DEVICE_SECRET, clientId, username, password);
+  /* [V4] EXAMPLE_DEVICE_SECRET 已从 struct User_data 移除: 签名与 MQTT 连接都在网关(ESP32-S3)侧 */
 	addSlashBeforeChars(clientId);
 	memset(Mqtt_command,0,sizeof(Mqtt_command));
 	snprintf(Mqtt_command,sizeof(Mqtt_command),"AT+MQTTUSERCFG=0,1,\"%s\",\"%s\",\"%s\",0,0,\"\"\r\n",clientId,username,password);

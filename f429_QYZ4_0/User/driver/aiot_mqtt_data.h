@@ -47,7 +47,9 @@ struct User_data {
   char WIFI_PASSWORD[30];
   char EXAMPLE_PRODUCT_KEY[60];
   char EXAMPLE_DEVICE_NAME[60];
-  char EXAMPLE_DEVICE_SECRET[60];
+  /* ★ device_secret 不在这里: 签名与 MQTT 连接都在网关(ESP32-S3)侧,
+   *   STM32 只保留拼 topic 需要的 product_key + device_name,
+   *   secret 落在 STM32 的 Flash 里就多了一个泄露点. */
   char Bootloader_fig;
 };
 
