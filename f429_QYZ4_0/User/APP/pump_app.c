@@ -67,6 +67,15 @@ void Pump_gear_app(void (*Pump_type)(uint16_t), uint8_t power)
     }
 }
 
+/* 当前命中窗口的档位: 段级 gear 非 0 用段级, 为 0 继承模块级档位.
+ * 老格式下发里没有段级档位, 5 段的 gear 全是 0 -> 全部继承模块级,
+ * 行为与"只有模块级档位"的量产固件完全一致. */
+static uint8_t cur_hit_gear(uint8_t mod)
+{
+return sched_module_gear(&aliot_data, mod, RTC_ctrl.GetTime.Hours, RTC_ctrl.GetTime.Minutes,
+Week[RTC_ctrl.GetDate.WeekDay]);
+}
+
 void PUMP_APP_entry(void *parameter)
 {
     //	RTC_ctrl.GetDate.WeekDay;
@@ -85,7 +94,7 @@ void PUMP_APP_entry(void *parameter)
             }
             else
             {
-                Pump_gear_app(Circulating_pump, sched_mod_gear(&aliot_data, SCHED_MOD_CIRCULATION)); // 开循环泵
+                Pump_gear_app(Circulating_pump, cur_hit_gear(SCHED_MOD_CIRCULATION)); // 开循环泵
             }
         }
         // 造浪泵的档位控制逻辑
@@ -105,7 +114,7 @@ void PUMP_APP_entry(void *parameter)
             }
             else
             {
-                Pump_gear_app(Wave_pump, sched_mod_gear(&aliot_data, SCHED_MOD_WAVEPUMP)); // 开造浪泵
+                Pump_gear_app(Wave_pump, cur_hit_gear(SCHED_MOD_WAVEPUMP)); // 开造浪泵
             }
         }
         rt_thread_mdelay(1000);

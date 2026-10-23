@@ -46,9 +46,9 @@ extern "C" {
 /* 单条记录上限(写完读回校验用的缓冲), struct Aliot_data 当前 192 字节 */
 #define ALIOT_STORE_MAX_RECORD_SIZE   512U
 /* 12bit 分钟字段的合法上限: 一天 1440 分钟(00:00 ~ 23:59) */
-#define ALIOT_STORE_MINUTE_MAX        1439U
+#define ALIOT_STORE_MINUTE_MAX        SCHED_MINUTE_MAX
 /* days_mask 合法上限: Week[8] 只用 bit0-6, bit7 永远匹配不上任何一天 */
-#define ALIOT_STORE_DAYS_MASK_MAX     0x7FU
+#define ALIOT_STORE_DAYS_MASK_MAX     SCHED_DAYS_MAX
 
 struct Aliot_store_header {
 	uint32_t magic;       /* ALIOT_STORE_MAGIC */
@@ -251,6 +251,14 @@ static inline void aliot_store_sanitize_module(uint32_t *win)
 		if (start_min > ALIOT_STORE_MINUTE_MAX || end_min > ALIOT_STORE_MINUTE_MAX
 			|| start_min > end_min) {
 			win[i] = 0U;
+			continue;
+		}
+		/* 不变式: 段级星期为 0 的段, 段级档位必须也是 0.
+		 * 理由: 段字里 days 占了 bit25-31, gear 占 bit22-24. 一个"days=0 但 gear!=0"
+		 * 的段字, 数值会落进[2^22, 2^25) —— 那是老格式的取值区间, 会被误判成
+		 * 老格式并解出乱掉的 start/end. 清段时连带清档位, 段字就永远是干净的. */
+		if (sched_win_days(win[i]) == 0U && sched_win_gear(win[i]) != 0U) {
+			win[i] &= ~((uint32_t)SCHED_WIN_GEAR_MASK << SCHED_WIN_GEAR_SHIFT);
 		}
 	}
 }

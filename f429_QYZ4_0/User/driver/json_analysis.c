@@ -17,9 +17,10 @@
 #define RINSE_TIME_MAX_SEC           (60U * 60U)
 #define RINSE_INTERVAL_MAX_SEC       (7U * 24U * 60U * 60U)
 
-/* 策略时间字段编码: 低 12bit = 起始分钟, 高 12bit = 结束分钟
- * (见各 APP 的 isTimeInRange: Star = tp & 0xfff, End = tp >> 12 & 0xfff) */
-#define STRATEGY_TIME_PARAM_MAX      (0x0FFFFFFFUL)
+/* time_param 取值上限: 两套格式都要收得下, 所以取满 32 bit.
+ * 老格式(12+12)的合法值恒 < 2^24, 新格式(days != 0)恒 >= 2^25,
+ * 落在中间的由 sched_tp_classify 判成"死区"并拒绝(见 aliot_data_types.h). */
+#define STRATEGY_TIME_PARAM_MAX      (0xFFFFFFFFUL)
 /* days_mask 只用 bit0-6(Week[8] 掩码表), bit7 永远匹配不上任何一天.
  * 钳到 0x7F: 旧固件 valueint 截断会把 300 存成 44(周二/三/五), 新固件存 255
  * (每天) —— 同一个下发两版执行日不同, 而且 Flash 里的旧值和新下发会存的值长期不一致.
@@ -72,17 +73,24 @@ static uint8_t get_bounded_seconds(cJSON *item, uint32_t maximum, const char *na
 
 /* 策略对象: days_mask + time_param_1..5
  * 云端格式不变: 一个 days_mask + 5 个 time_param.
- *  - 云端的 days_mask 复制到 5 段(每段自带星期掩码), 段与段互不影响
- *  - time_param 外部是 12 bit 打包(start | end<<12), 内部解成 11 bit 存
+ *  - time_param 支持两套格式, 设备按值域自动判别(判别/解包在 aliot_data_types.h):
+ *      老格式: start(12) | end(12)<<12, 值恒 < 2^24
+ *      新格式: start(11) | end(11)<<11 | gear(3)<<22 | days(7)<<25, 有效段恒 >= 2^25
+ *  - 老格式: 段级星期用云端那一份 days_mask(复制到 5 段), 段级档位=0(继承模块级)
+ *  - 新格式: 段级星期/档位用值里自带的, 不受云端那份 days_mask 影响
  *  - time_param == 0 -> 该段清成零长度窗口(start=end=0, 执行层跳过).
  *    星期掩码保留: 回执的 days_mask 是 5 段按位 AND, 保留才和云端下发值对得上
- *  - start > end(配错, 跨午夜请拆两段) / 分钟越界: 拒绝 + 保留旧值 + 告警 */
+ *  - start > end(配错, 跨午夜请拆两段) / 分钟越界 / 落在判别死区:
+ *    拒绝 + 保留旧值 + 告警 */
 struct Strategy_Params {
 	uint8_t  has_days_mask;
 	uint8_t  has_window[SCHED_WINDOW_COUNT];
 	uint8_t  days_mask;
+	uint8_t  fmt[SCHED_WINDOW_COUNT];        /* SCHED_TP_FMT_OLD / _NEW */
 	uint16_t start_min[SCHED_WINDOW_COUNT];
 	uint16_t end_min[SCHED_WINDOW_COUNT];
+	uint8_t  gear[SCHED_WINDOW_COUNT];       /* 只对新格式有意义 */
+	uint8_t  days[SCHED_WINDOW_COUNT];       /* 只对新格式有意义 */
 };
 
 static const char *const g_strategy_time_name[SCHED_WINDOW_COUNT] = {
@@ -94,8 +102,10 @@ static uint8_t parse_strategy_object(cJSON *strategy, const char *tag, struct St
 {
 	cJSON *item;
 	uint32_t value;
-	uint32_t start_min;
-	uint32_t end_min;
+	uint32_t disp_start;
+	uint32_t disp_end;
+	uint8_t  fmt;
+	uint8_t  rc;
 	uint8_t  i;
 	uint8_t  parsed = 0;
 
@@ -120,39 +130,72 @@ static uint8_t parse_strategy_object(cJSON *strategy, const char *tag, struct St
 		if (get_uint_field(item, STRATEGY_TIME_PARAM_MAX, tag, g_strategy_time_name[i], &value) == 0U) {
 			continue;		/* 非法值: 保留旧值 */
 		}
-		start_min = value & 0xfffU;
-		end_min = (value >> 12) & 0xfffU;
-		if (aliot_time_param_out_of_range(value) != 0U) {
-			/* 12bit 分钟字段越界(>1439). 例如 0x0FFFF000 = 起始 0 + 结束 4095,
-			 * 执行器 current>=start && current<=end 恒真 = 全天开,
-			 * 一次异常下发就能把加热棒设成全天开. 必须拒绝. */
-			rt_kprintf("[JSON] %s.%s rejected: minute field out of range (start=%u end=%u)\r\n",
-						tag, g_strategy_time_name[i], (unsigned)start_min, (unsigned)end_min);
+		fmt = sched_tp_classify(value);
+		if (fmt == SCHED_TP_FMT_ILLEGAL) {
+			/* 判别死区 [2^24, 2^25): 既不是合法老格式(老格式值恒 < 2^24),
+			 * 也不满足新格式 days != 0(有效段恒 >= 2^25).
+			 * 这类值多半是"新格式里 days=0 却带了档位"的坏值: 它落进老格式区间,
+			 * 会被解成乱掉的 start/end, 变成一个看起来合法的错误时间窗. 直接拒绝. */
+			rt_kprintf("[JSON] %s.%s rejected: value 0x%08X is in the format dead zone\r\n",
+						tag, g_strategy_time_name[i], (unsigned)value);
 			continue;
 		}
-		if (start_min > end_min) {
-			/* 起始 > 结束: 分钟区间恒不匹配, 属于配错.
-			 * 明确拒绝 + 不回执, 让用户知道是配置问题(跨午夜请拆成两段:
-			 * 22:00-23:59 + 00:00-06:00), 而不是"设置成功但设备不动". */
-			rt_kprintf("[JSON] %s.%s rejected: start(%u) > end(%u), cross-midnight must be split into two windows\r\n",
-						tag, g_strategy_time_name[i], (unsigned)start_min, (unsigned)end_min);
-			continue;
+		if (fmt == SCHED_TP_FMT_NEW) {
+			disp_start = (value >> SCHED_WIN_START_SHIFT) & SCHED_WIN_START_MASK;
+			disp_end = (value >> SCHED_WIN_END_SHIFT) & SCHED_WIN_END_MASK;
+			rc = sched_tp_decode_new(value, &out->start_min[i], &out->end_min[i],
+									 &out->gear[i], &out->days[i]);
+			if (rc == SCHED_TP_ERR_RANGE) {
+				/* 分钟字段越界(>1439). 例如 0x0FFFF000 解出来 start=0 end=2046,
+				 * 执行器 current>=start && current<=end 恒真 = 全天开, 高危输入. */
+				rt_kprintf("[JSON] %s.%s rejected: minute field out of range (start=%u end=%u)\r\n",
+							tag, g_strategy_time_name[i], (unsigned)disp_start, (unsigned)disp_end);
+				continue;
+			}
+			if (rc == SCHED_TP_ERR_ORDER) {
+				rt_kprintf("[JSON] %s.%s rejected: start(%u) > end(%u), cross-midnight must be split into two windows\r\n",
+							tag, g_strategy_time_name[i], (unsigned)disp_start, (unsigned)disp_end);
+				continue;
+			}
+		} else {
+			/* 老格式(含 tp == 0): 12 bit 分钟 -> 内部 11 bit.
+			 * 段级星期用云端那一份 days_mask(apply 时刷到 5 段),
+			 * 段级档位=0 = 继承模块级(老格式本来就没有段级档位). */
+			disp_start = value & 0xfffU;
+			disp_end = (value >> 12) & 0xfffU;
+			rc = sched_tp_decode_old(value, &out->start_min[i], &out->end_min[i]);
+			if (rc == SCHED_TP_ERR_RANGE) {
+				rt_kprintf("[JSON] %s.%s rejected: minute field out of range (start=%u end=%u)\r\n",
+							tag, g_strategy_time_name[i], (unsigned)disp_start, (unsigned)disp_end);
+				continue;
+			}
+			if (rc == SCHED_TP_ERR_ORDER) {
+				/* 起始 > 结束: 分钟区间恒不匹配, 属于配错.
+				 * 明确拒绝 + 不回执, 让用户知道是配置问题(跨午夜请拆成两段:
+				 * 22:00-23:59 + 00:00-06:00), 而不是"设置成功但设备不动". */
+				rt_kprintf("[JSON] %s.%s rejected: start(%u) > end(%u), cross-midnight must be split into two windows\r\n",
+							tag, g_strategy_time_name[i], (unsigned)disp_start, (unsigned)disp_end);
+				continue;
+			}
+			out->gear[i] = 0U;
+			out->days[i] = 0U;
 		}
 		/* value == 0 -> 该段清成零长度窗口(start=end=0), 执行层按空窗口跳过.
 		 * 注意: 5 段必须能被单独清除, 所以这里接受 0 而不是拒绝.
 		 * 星期掩码保留(不清零): 回执的 days_mask = 5 段按位 AND,
 		 * 清掉的话回执会变成 0, 和云端下发的 days_mask 对不上. */
+		out->fmt[i] = fmt;
 		out->has_window[i] = 1;
-		out->start_min[i] = (uint16_t)start_min;
-		out->end_min[i] = (uint16_t)end_min;
 		parsed = 1;
 	}
 	return parsed;
 }
 
 /* 把解析结果写进模块(只改本次下发的字段):
- *   - days_mask(若下发) -> 复制到 5 段
- *   - time_param_N(若下发) -> 改该段的 start/end, 星期与档位沿用该段现值 */
+ *   - days_mask(若下发) -> 复制到 5 段(老格式语义: 云端只有一份星期, 对所有段统一生效)
+ *   - time_param_N(若下发) -> 按它自己的格式改该段:
+ *       老格式: start/end 用解出来的值, 星期沿用(上面已刷成云端那份), 段级档位=0(继承模块级)
+ *       新格式: start/end/段级星期/段级档位都用值里自带的 */
 static void sched_apply_strategy(struct Aliot_data *d, uint8_t mod, const struct Strategy_Params *sp)
 {
 	uint8_t i;
@@ -168,12 +211,21 @@ static void sched_apply_strategy(struct Aliot_data *d, uint8_t mod, const struct
 		}
 	}
 	for (i = 0; i < SCHED_WINDOW_COUNT; i++) {
-		if (sp->has_window[i]) {
-			uint32_t w = d->modules[mod].win[i];
-			uint8_t days = sched_win_days(w);
-			uint8_t gear = sched_mod_gear(d, mod);
-			d->modules[mod].win[i] = sched_win_make(sp->start_min[i], sp->end_min[i], gear, days);
+		uint32_t w;
+		uint8_t days;
+		uint8_t gear;
+
+		if (!sp->has_window[i]) {
+			continue;
 		}
+		w = d->modules[mod].win[i];
+		days = sched_win_days(w);
+		gear = 0U;
+		if (sp->fmt[i] == SCHED_TP_FMT_NEW) {
+			days = sp->days[i];		/* 新格式: 段级星期用它自己的 */
+			gear = sp->gear[i];		/* 新格式: 段级档位用它自己的 */
+		}
+		d->modules[mod].win[i] = sched_win_make(sp->start_min[i], sp->end_min[i], gear, days);
 	}
 }
 
