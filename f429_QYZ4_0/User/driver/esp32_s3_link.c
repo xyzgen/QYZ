@@ -291,15 +291,14 @@ void esp32_s3_link_start(void)
     link_uart_rx_overflow = 0U;
     encoded_length = 0U;
     discard_until_delimiter = 0U;
-    /* 拉低 = 复位 ESP32(让它重新跑一遍并重发 HELLO, 强制握手建立).
-     * ★ 下面每一条 return 都必须先把 EN 拉回高: 留在低就是把它锁在复位态. */
-    HAL_GPIO_WritePin(ESP32_EN_GPIO_Port, ESP32_EN_Pin, GPIO_PIN_RESET);
+    /* ★ 不再复位 ESP32: PC8(ESP32_EN) 已改成**输入态**, MCU 彻底不驱动这个脚.
+     *   原因: MCU 与 ESP_EN 之间没有串联电阻, 只要 MCU 还能输出, 任何一次写低都会
+     *   把 EN 硬短接到两个 10K 上拉 -> ESP32 永远停在复位(2026-10-26 实机故障).
+     *   握手不依赖复位: STM32 每 5 秒发一次 HELLO(net_work.c 的心跳), 网关每次都回. */
     if (HAL_UARTEx_ReceiveToIdle_IT(&huart7, link_uart_rx_buffer,
                                     sizeof(link_uart_rx_buffer)) != HAL_OK) {
         rt_mutex_delete(link_tx_mutex);
         link_tx_mutex = RT_NULL;
-        /* ★ 失败也要释放复位: 拉低之后直接 return 会把 ESP32 永久锁在复位态 */
-        HAL_GPIO_WritePin(ESP32_EN_GPIO_Port, ESP32_EN_Pin, GPIO_PIN_SET);
         rt_kprintf("ESP32 link UART receive start failed\r\n");
         return;
     }
@@ -309,15 +308,11 @@ void esp32_s3_link_start(void)
         (void)HAL_UART_AbortReceive(&huart7);
         rt_mutex_delete(link_tx_mutex);
         link_tx_mutex = RT_NULL;
-        /* ★ 同上: 失败也要把 EN 拉回高 */
-        HAL_GPIO_WritePin(ESP32_EN_GPIO_Port, ESP32_EN_Pin, GPIO_PIN_SET);
         rt_kprintf("ESP32 link thread creation failed\r\n");
         return;
     }
     rt_thread_startup(thread);
-    /* 释放复位: ESP32 重新启动, 会重发 HELLO -> 握手必然建立.
-     * (UART 接收此时已就绪, 不会漏掉) */
-    HAL_GPIO_WritePin(ESP32_EN_GPIO_Port, ESP32_EN_Pin, GPIO_PIN_SET);
+    /* 不复位 ESP32, 也不碰 PC8(它是输入态). 握手靠 5 秒一次的 HELLO 心跳. */
 }
 
 void esp32_s3_link_uart_rx_event(uint16_t size)
