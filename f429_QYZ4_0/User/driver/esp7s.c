@@ -302,7 +302,11 @@ void esp(int argc, char**argv)
 	}else if(strcmp(str, "mqtt4") == 0){
 		Aliyun_Progress_Reported(1);
 	}else if(strcmp(str, "mqtt5") == 0){
-		Aliyun_version_Reported(FIRMWARE_VERSIONS);
+		/* ★ 2026-10-26: 宏 FIRMWARE_VERSIONS 已从 aiot_mqtt_data.h 删除
+		 *   (全工程只有本行用它, 而本文件是死文件: 不在 Keil 工程里, 且还 include
+		 *    了已删除的 aiot_mqtt_sign.h, 就算加回工程也编不过).
+		 *   本模块版本号用字面量就地表达, 语义与原宏完全一致. */
+		Aliyun_version_Reported("1.0.0");
 	}else if(strcmp(str, "mqtt6") == 0){
 		Aliyun_GET_OTA_DATA();
 	}else if(strcmp(str, "mqtt7") == 0){

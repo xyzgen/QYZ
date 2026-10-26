@@ -17,7 +17,9 @@ extern "C" {
 extern volatile uint8_t g_ota_in_progress;
 
 
-#define FIRMWARE_VERSIONS "1.0.0"
+/* 旧 ESP-07S 模块的固件版本宏 FIRMWARE_VERSIONS 已于 2026-10-26 删除.
+   全工程只有死文件 esp7s.c 用过它, 而 esp7s.c 现在还 include 了已删除的
+   aiot_mqtt_sign.h, 本来就编不过. 现固件版本一律用 OTA.h 的 CURRENT_VERSIONS. */
 
 #define FLASH_SEVE_CONNECT_DATA_ADDR 0x08008000
 #define FLASH_SEVE_USER_DATA_ADDR 0x0800C000

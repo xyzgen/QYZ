@@ -81,7 +81,22 @@ void OTA_entry(void *parameter){
 	while(1){
 		switch(OTA_Status){
 			case 0:{			//检查版本
-				if(strstr(CURRENT_VERSIONS,ota_data.version)){		//判断云端下发的版本是否与当前版本相同
+				/* ★ 必须用 strcmp 精确比较, **不能用 strstr**:
+				 *   strstr 是子串匹配 —— 云端出 "6.4.2" 时, 它是 "6.4.20" 的子串 ->
+				 *   设备会误判"已经是这个版本" -> 静默跳过 OTA 升级(设备永远升不上).
+				 *   ota_data.version 由 json_analysis.c 用 memset + strncpy(size-1) 填,
+				 *   保证 NUL 结尾, 可安全用 strcmp. */
+				if(ota_data.version[0] == '\0'){
+					/* 云端 OTA 信息里没有版本号. strstr 的旧行为会把它当成"版本一致"静默跳过;
+					 * 这里也不能继续往下走: 下面的 case 1 会先挂起全部业务任务, 若 size/fileLength
+					 * 也是 0, case 1 里的 if 一次都不成立 -> 状态机永远停在 case 1 -> 整机卡死.
+					 * 所以直接放弃本次升级并复位 ota_flag. */
+					rt_kprintf("\r\nOTA info missing version, abort upgrade\r\n");
+					ota_flag = 0;
+					OTA_Status = 100;
+					break;
+				}
+				if(strcmp(CURRENT_VERSIONS, ota_data.version) == 0){		//判断云端下发的版本是否与当前版本相同
 					rt_kprintf("\r\n版本一致\r\n");
 					Aliyun_Progress_Reported(100);				//上报进度 100
 					Aliyun_version_Reported(CURRENT_VERSIONS);	//上传当前版本
