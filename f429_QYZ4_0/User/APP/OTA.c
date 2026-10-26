@@ -65,6 +65,139 @@ uint16_t calculate_crc16_ibm(uint8_t const *buffer, size_t len)
     return crc;
 }
 
+/* ================================================================
+ * OTA 失败收口 (2026-10-27, 审计发现, 出货前必须解决)
+ *
+ * 现状的问题:
+ *   OTA 一旦失败(下载中断 / CRC 错 / 写 flash 错 / 云端包地址错 / 网络断),
+ *   状态机会回到 case 0 重新走一遍 -> 业务任务被**再次挂起** -> 再试 -> 无限循环;
+ *   而全工程**没有一处 rt_thread_resume 业务任务**, 唯一的恢复路径是
+ *   case 3 的 HAL_NVIC_SystemReset().
+ *   => 云端下发一个升不上去的版本, 设备就变成砖:
+ *      - 10 个业务任务全程挂起 -> 定时策略 / 换水反冲 / 水位保护 / 泵全停,
+ *        缸里没水了都不会停泵;
+ *      - 业务属性上报停 -> App 什么都看不到, 设备"活着但完全静默";
+ *      - 只有断电重启能恢复, 重启后云端又会触发 OTA -> 循环。
+ *
+ * 收口(唯一出口 ota_abort()):
+ *   超时(OTA_TIMEOUT_SEC) 或 连续失败超限(OTA_MAX_FAIL)
+ *   -> 恢复业务任务 + 复位标志 + 上报"升级失败"(-1) + 放弃本次 OTA。
+ *
+ * ★ OTA 期间这些任务会被挂起(挂起与恢复必须用同一张表, 否则会漏恢复):
+ *     Sensor_APP / Waterlevel_APP / ChangeWater_APP / RinsePump_APP
+ *     PUMP / PUMP_APP / Germicidal_APP / Temp5_APP / Temp6_APP / Temp7_APP
+ *   以下**不能**挂起:
+ *     Aliot_APP (MQTT publish 主线程, OTA download request 走它)
+ *     NET_WORK  (网络连接管理, OTA 收不到 reply)
+ *     Local_Save_APP (flash 写, 不然写 OTA 数据会冲突)
+ *     AI_WB2/ESP/WH_BLE (底层驱动, 不能停)
+ * ================================================================ */
+#define OTA_SUSPEND_MAX        12
+#define OTA_TIMEOUT_SEC        600     /* 单次 OTA 最长 10 分钟 */
+#define OTA_MAX_FAIL           3       /* 连续失败 3 次就放弃 */
+#define OTA_BLOCK_STALL_MAX    3       /* 连续 3 块无进展就放弃本轮 */
+
+/* OTA 期间被挂起的业务任务 */
+static const char *const ota_business_task_names[] = {
+	"Sensor_APP",
+	"Waterlevel_APP",
+	"ChangeWater_APP",
+	"RinsePump_APP",
+	"PUMP",
+	"PUMP_APP",
+	"Germicidal_APP",
+	"Temp5_APP", "Temp6_APP", "Temp7_APP",
+	NULL
+};
+
+/* 真正挂成功的线程.
+ * ★ rt_thread_suspend() 只对 RT_THREAD_READY 状态的线程生效: 线程正在 delay 时
+ *   它返回 -RT_ERROR 且**根本没挂上**。不看返回值就恢复, 会漏掉这类线程。 */
+static rt_thread_t ota_suspended_threads[OTA_SUSPEND_MAX];
+static uint8_t      ota_suspended_count = 0;
+
+/* 本次 OTA 的状态 */
+static volatile uint8_t ota_active = 0;      /* 1 = 本次 OTA 已开始(业务任务挂起过) */
+static rt_tick_t         ota_begin_tick = 0;  /* 本次 OTA 的起始时刻 */
+static uint8_t           ota_fail_count = 0;  /* 连续失败次数 */
+
+/* 挂起业务任务 */
+static void ota_suspend_business_tasks(void)
+{
+	rt_thread_t t;
+	int i;
+
+	if (ota_suspended_count > 0U) {
+		return;                     /* 已经挂过, 不要重复挂 */
+	}
+	for (i = 0; ota_business_task_names[i] != NULL; i++) {
+		t = rt_thread_find((char *)ota_business_task_names[i]);
+		if (t == RT_NULL) {
+			continue;
+		}
+		if (ota_suspended_count >= OTA_SUSPEND_MAX) {
+			/* ★ 表满了还挂 = 挂上了却没槽位恢复 = 永久挂起 -> 一样是变砖.
+			 *   所以宁可**不挂**(这个任务继续跑), 也不能挂完不恢复. */
+			rt_kprintf("[OTA] suspend %s SKIPPED(table full)\r\n", ota_business_task_names[i]);
+			continue;
+		}
+		if (rt_thread_suspend(t) == RT_EOK) {
+			ota_suspended_threads[ota_suspended_count++] = t;
+			rt_kprintf("[OTA] suspended %s\r\n", ota_business_task_names[i]);
+		} else {
+			rt_kprintf("[OTA] suspend %s FAILED(not READY)\r\n", ota_business_task_names[i]);
+		}
+	}
+}
+
+/* 恢复业务任务 —— 设备不砖的最后一道防线, 每条放弃路径都必须调用 */
+static void ota_resume_business_tasks(void)
+{
+	uint8_t i;
+
+	for (i = 0; i < ota_suspended_count; i++) {
+		if (ota_suspended_threads[i] != RT_NULL) {
+			rt_thread_resume(ota_suspended_threads[i]);
+			rt_kprintf("[OTA] resumed %s\r\n", ota_suspended_threads[i]->name);
+			ota_suspended_threads[i] = RT_NULL;
+		}
+	}
+	ota_suspended_count = 0;
+}
+
+/* 本次 OTA 是否已经超时 */
+static uint8_t ota_timed_out(void)
+{
+	if (ota_active == 0U) {
+		return 0U;
+	}
+	if ((rt_tick_t)(rt_tick_get() - ota_begin_tick) >=
+		(rt_tick_t)(OTA_TIMEOUT_SEC * RT_TICK_PER_SECOND)) {
+		return 1U;
+	}
+	return 0U;
+}
+
+/* 放弃本次 OTA —— 所有失败路径的唯一出口.
+ *   注意: 这里必须**先恢复业务任务**, 否则设备就是砖。 */
+static void ota_abort(uint8_t *state, const char *why)
+{
+	rt_kprintf("\r\n[OTA] ABORT: %s (fail=%u)\r\n", why, (unsigned)ota_fail_count);
+
+	ota_resume_business_tasks();       /* ★ 先把业务任务放回来 */
+	g_ota_in_progress = 0;
+	ota_flag = 0;
+	ota_active = 0;
+	ota_fail_count = 0;
+	ota_begin_tick = 0;
+
+	/* 上报"升级失败": Aliyun_Progress_Reported 的取值范围里 -1 就是升级失败.
+	 *   再补报一次当前版本, 让云端知道设备仍跑在老版本上。 */
+	Aliyun_Progress_Reported(-1);
+	Aliyun_version_Reported(CURRENT_VERSIONS);
+
+	*state = 100;                     /* 挂起 OTA 任务, 等下一次云端下发 */
+}
 void OTA_entry(void *parameter){
 	
 	uint8_t OTA_Status = 0;
@@ -79,6 +212,13 @@ void OTA_entry(void *parameter){
 	rt_thread_suspend(OTA_APPID);	          		//挂起 OTA 任务
 	rt_schedule();
 	while(1){
+		/* ★ OTA 总超时收口: 每一轮都查.
+		 *   case 1 里"网络没连上"是 mdelay(1000) 后原地不动, 没有别的出口;
+		 *   不查总超时, 云端一个升不上去的包就能让业务任务永久挂起 -> 设备变砖. */
+		if (ota_timed_out()) {
+			ota_abort(&OTA_Status, "timeout");
+			continue;
+		}
 		switch(OTA_Status){
 			case 0:{			//检查版本
 				/* ★ 必须用 strcmp 精确比较, **不能用 strstr**:
@@ -102,34 +242,26 @@ void OTA_entry(void *parameter){
 					Aliyun_version_Reported(CURRENT_VERSIONS);	//上传当前版本
 					OTA_Status = 100;
 					ota_flag = 0;
+					ota_active = 0;		/* 同版本 = 没在 OTA, 清掉残留状态 */
+					ota_fail_count = 0;
 				}else{		//版本不同 OTA 升级
-					rt_kprintf("\r\n开始获取升级包\r\n");
-					/* OTA 开始:挂起会塞业务消息到 MQ 的 task,但保留:
-					 *   - Aliot_APP (MQTT publish 主线程,OTA download request 走它)
-					 *   - NET_WORK   (网络连接管理,OTA 收不到 reply)
-					 *   - Local_Save_APP (flash 写,不然写 OTA 数据会冲突)
-					 *   - AI_WB2/ESP/WH_BLE (底层驱动,不能停)
-					 * 反正 OTA 完会重启,不需要 resume */
-					g_ota_in_progress = 1;
-					{
-						rt_thread_t t;
-						const char *suspend_list[] = {
-							"Sensor_APP",
-							"Waterlevel_APP",
-							"ChangeWater_APP",
-							"RinsePump_APP",
-							"PUMP",
-							"PUMP_APP",
-							"Germicidal_APP",
-							"Temp5_APP", "Temp6_APP", "Temp7_APP",
-							NULL
-						};
-						for (int i = 0; suspend_list[i]; i++) {
-							t = rt_thread_find((char *)suspend_list[i]);
-							if (t != RT_NULL) {
-								rt_thread_suspend(t);
-								rt_kprintf("[OTA] suspended %s\r\n", suspend_list[i]);
-							}
+					if (ota_active == 0U) {
+						/* 第一次进入 OTA: 记录起始时刻 + 挂起业务任务 */
+						rt_kprintf("\r\n开始获取升级包\r\n");
+						ota_begin_tick = rt_tick_get();
+						ota_fail_count = 0;
+						ota_active = 1;
+						g_ota_in_progress = 1;
+						ota_suspend_business_tasks();
+					} else {
+						/* ★ 失败后重试: 计数. 超过上限就放弃并**恢复业务任务**,
+						 *   否则云端一个升不上去的包就能把设备变成砖。 */
+						ota_fail_count++;
+						rt_kprintf("\r\n[OTA] retry %u/%u\r\n",
+								   (unsigned)ota_fail_count, (unsigned)OTA_MAX_FAIL);
+						if (ota_fail_count >= OTA_MAX_FAIL) {
+							ota_abort(&OTA_Status, "too many failures");
+							break;
 						}
 					}
 					rt_thread_mdelay(50);
@@ -173,19 +305,34 @@ void OTA_entry(void *parameter){
 						}else{
 							OTA_Status = 2;
 						}
+					}else{
+						/* ★ 云端给的固件大小非法(0 或 <=256): 本协议按 256 字节块下载,
+						 *   这种包根本下不下来. 原来这里什么都不做 -> 状态机永远停在 case 1
+						 *   -> 业务任务永久挂起 -> 设备变砖. */
+						rt_kprintf("\r\nOTA size invalid(%ld)\r\n", ota_data.size);
+						OTA_ERR = 1;
+						OTA_Status = 0;
 					}
 				}
 			}break;
 			case 2:{			//循环获取升级包
 				uint16_t crc16;
 				uint8_t current_step;
+				uint8_t stall = 0;			/* ★ 连续无进展次数 */
+				uint32_t cont_before = 0;		/* ★ 本轮下载前的进度, 用来判断有没有进展 */
 					rt_kprintf("\r\n开始获取升级包\r\n");
 				last_reported_step = 0;  /* 进入 case2 重置进度上报计数器 */
 				while(1){
+					/* ★ 内层是 while(1), 外层的超时检查根本轮不到 -> 这里也要查 */
+					if (ota_timed_out()) {
+						OTA_ERR = 1;
+						break;
+					}
 					if(connect_status == 0){		//判断 wifi 是否连接
 						rt_thread_mdelay(1000);
 						continue;
 					}
+					cont_before = Current_download_Cont;
 					if((ota_data.fileLength - Current_download_Cont) > 256){		//剩余长度大于 256
 						Aliyun_OTA_Download_Reported(ota_data.streamId,256,Current_download_Cont);		//请求下载数据包
 						result = rt_event_recv(&ota_download_event, (EVENT_OTA_DOWNLOAD),	//等待下载数据
@@ -246,6 +393,19 @@ void OTA_entry(void *parameter){
 					}else{												//剩余长度为 0
 						OTA_Status = 0;
 						break;
+					}
+					/* ★ 本轮没有进展(收不到包 / CRC 错 / offset 不匹配)时, 原来会在这里
+					 *   原地死循环(既不涨进度也不退出) -> 卡在 case 2 -> 业务任务永久挂起. */
+					if (Current_download_Cont == cont_before) {
+						stall++;
+						rt_kprintf("\r\n[OTA] no progress %u/%u\r\n",
+								   (unsigned)stall, (unsigned)OTA_BLOCK_STALL_MAX);
+						if (stall >= OTA_BLOCK_STALL_MAX) {
+							OTA_ERR = 1;
+							break;
+						}
+					} else {
+						stall = 0;
 					}
 					rt_thread_mdelay(100);
 				}
