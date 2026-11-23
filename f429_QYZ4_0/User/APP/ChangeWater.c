@@ -12,9 +12,12 @@
 #include "Sensor.h"
 #include "RinsePump.h"   // 访问 g_action_lock（与手动/自动反冲洗互斥）
 #include "WaterTiming.h"
+#include "work_stage.h"
+#include "sewage_drain.h"
+#include "dc_current.h"
 
-#define Filter_Sensor		CGQ2			//清水仓水位
-#define Sediment_Sensor		CGQ3			//沉淀仓水位
+/* 过滤仓/沉淀仓水位: 通道与取反都可配(默认还是 CGQ2/CGQ3) */
+#define Filter_Sensor		io_cgq_read_role(DEV_CGQ_ROLE_FILTER)
 
 /* DC1~DC6 业务宏统一来自 sys_config.h（通过 aiot_mqtt_data.h 包含） */
 
@@ -27,6 +30,277 @@
 static uint8_t saved_cir_pump_enabled = 0;
 static uint8_t saved_cir_pump_gear = 0;
 volatile uint8_t g_change_water_active = 0U;
+
+/* ========================================================================== */
+/* ========================================================================== */
+/* 流程状态上报(2026-11-06)                                                   */
+/*   云端只下发一个开关, 本机多器件分阶段执行。                                     */
+/*   两条属性, 每条一个数字:                                                  */
+/*       change_water_status : 换水                                            */
+/*       backwash_status     : 反冲洗(手动/自动共用)                            */
+/*   编码 = 阶段 * 100 + 错误:                                                */
+/*       0     空闲 / 已完成                                                  */
+/*       N00   第 N 阶段进行中                                                */
+/*       N0X   第 N 阶段出错, X = 毛病号(1..9, 见 docs/device_fault_codes.md)  */
+/*   ★ 本段只读状态、只发上报, 不参与控制。                                    */
+/* ========================================================================== */
+static uint16_t s_flow_status[2];                        /* [0]=换水 [1]=反冲洗 */
+static work_task_t s_active_task = WORK_TASK_NONE;       /* 当前在跑的任务 */
+static uint8_t s_active_stage;                           /* 当前阶段(1..9) */
+static uint8_t s_active_error;                           /* 0 = 无错, 否则毛病号 */
+static uint8_t s_active_error_dev;                       /* 报错设备号(清除时匹配用) */
+
+/* 排水阶段检测到"抽空"后置位: 状态机看到它就提前推进(2026-11-06) */
+static uint8_t g_change_water_drained;
+
+/* 阶段 5 的循环泵档位(70%起, 补水跟不上时逐级 +10%, 上限 100%) */
+static uint16_t g_stage5_circ_power = 700U;
+
+static int flow_index(work_task_t task)
+{
+    if (task == WORK_TASK_CHANGE_WATER) {
+        return 0;
+    }
+    if ((task == WORK_TASK_RINSE_MANUAL) || (task == WORK_TASK_RINSE_AUTO)) {
+        return 1;
+    }
+    return -1;
+}
+
+static void flow_status_publish(int index, uint16_t code)
+{
+    static const char *const names[2] = {"change_water_status", "backwash_status"};
+    char payload[48];
+
+    if ((index < 0) || (index > 1)) {
+        return;
+    }
+    if (code == s_flow_status[index]) {
+        return;
+    }
+    s_flow_status[index] = code;
+    snprintf(payload, sizeof(payload), "{\"%s\":%u}", names[index], (unsigned)code);
+    Aliyun_Property_Reported(payload);
+    rt_kprintf("[FlowStatus] %s=%u\r\n", names[index], (unsigned)code);
+}
+
+void work_stage_update(work_task_t task, uint8_t stage)
+{
+    int index = flow_index(task);
+
+    if (index < 0) {
+        return;
+    }
+    if (stage == 0U) {
+        /* 只有"自己占着"的任务才能清 0: RinsePump 线程每轮会同时汇报
+         * 手动/自动两路, 另一路的 0 不能把正在跑的任务冲掉。 */
+        if (s_active_task != task) {
+            return;
+        }
+        s_active_task = WORK_TASK_NONE;
+        s_active_stage = 0U;
+        s_active_error = 0U;
+        flow_status_publish(index, 0U);
+        return;
+    }
+    if (stage > 9U) {
+        stage = 9U;
+    }
+    s_active_task = task;
+    s_active_stage = stage;
+    flow_status_publish(index, (uint16_t)((uint16_t)stage * 100U + s_active_error));
+}
+
+/* 阶段失败: 把错误并进该流程的状态码(阶段*100 + 毛病号) */
+void work_stage_fail(work_task_t task, uint8_t stage)
+{
+    int index = flow_index(task);
+
+    if ((index < 0) || (stage == 0U)) {
+        return;
+    }
+    s_active_task = task;
+    s_active_stage = (stage > 9U) ? 9U : stage;
+    s_active_error = 1U;        /* 未指定毛病时按"器件异常" */
+    flow_status_publish(index,
+                        (uint16_t)((uint16_t)s_active_stage * 100U + s_active_error));
+}
+
+uint16_t work_stage_current(void)
+{
+    int index = flow_index(s_active_task);
+    return (index < 0) ? 0U : s_flow_status[index];
+}
+
+/* ---- 器件故障: 并入"当前流程的状态码" ---------------------------------- *
+ * 用户已经在云端逐个器件上报了状态, 所以这里**不再单独发 fault_code**;
+ * 只在有流程在跑时, 把毛病号写进该流程状态码的个位(如 308 = 第3阶段·卡泵)。
+ * 没有流程在跑时只打一行日志(器件状态本来就有)。                          */
+void work_fault_report(work_device_t dev, work_problem_t problem)
+{
+    int index;
+
+    if ((dev <= WORK_DEV_NONE) || (problem == WORK_PROB_NONE)) {
+        return;
+    }
+    rt_kprintf("[WorkFault] dev=%u problem=%u\r\n",
+               (unsigned)dev, (unsigned)problem);
+    if ((s_active_task == WORK_TASK_NONE) || (s_active_stage == 0U)) {
+        return;
+    }
+    index = flow_index(s_active_task);
+    if (index < 0) {
+        return;
+    }
+    s_active_error = (uint8_t)problem;
+    s_active_error_dev = (uint8_t)dev;      /* 记住是哪个设备报的, 清除时按它匹配 */
+    flow_status_publish(index,
+                        (uint16_t)((uint16_t)s_active_stage * 100U + s_active_error));
+}
+
+void work_fault_clear(work_device_t dev)
+{
+    int index;
+
+    /* 只清除"报这个错的那台设备"; 否则 A 设备恢复会把 B 设备的故障码一起抹掉 */
+    if ((s_active_task == WORK_TASK_NONE) || (s_active_stage == 0U) ||
+        (s_active_error == 0U) || ((uint8_t)dev != s_active_error_dev)) {
+        return;
+    }
+    index = flow_index(s_active_task);
+    if (index < 0) {
+        return;
+    }
+    s_active_error = 0U;
+    flow_status_publish(index, (uint16_t)((uint16_t)s_active_stage * 100U));
+}
+
+uint16_t work_fault_current(void)
+{
+    return (uint16_t)s_active_error;
+}
+
+/* ========================================================================== */
+/* 排污泵抽空检测(2026-11-06)                                                  */
+/*   干抽时泵会"抽一下停一下" -> DC3 电流在高/低之间来回跳。                     */
+/*   统计循环次数, 到 N 次且抽够最短时间 -> 判定抽空。                          */
+/*   ★ 判定结果: 阶段2/3 = 提前进入下一步; 阶段5 = 循环泵逐级提档。            */
+/* ========================================================================== */
+/* ★ 2026-11: 抽空判据的电流阈值/循环次数/最短时间全部来自设备配置(默认值不变) */
+#define SEWAGE_DRAIN_ARM_A       ((float)dev_cfg()->sewage_drain_arm_ma / 1000.0f)
+#define SEWAGE_DRAIN_OFF_A       ((float)dev_cfg()->sewage_drain_off_ma / 1000.0f)
+#define SEWAGE_DRAIN_CYCLES      ((uint8_t)dev_cfg()->sewage_drain_cycles)
+#define SEWAGE_DRAIN_MIN_MS      ((uint32_t)dev_cfg()->sewage_drain_min_sec * 1000U)
+#define SEWAGE_DRAIN_DIAG_MS     5000U   /* 诊断打印间隔(纯日志, 不参与判定) */
+
+typedef struct {
+    uint8_t  started;
+    uint8_t  armed;      /* 见过"在抽水" */
+    uint8_t  dipped;     /* 命令 ON 期间见过"掉下去" */
+    uint8_t  cycles;     /* "抽-停-抽"循环次数 */
+    uint8_t  stalled;    /* 1 = 命令抽水但电流持续为 0 */
+    uint8_t  stall_reported;
+    uint32_t begin_ms;
+    uint32_t diag_ms;
+    uint32_t last_ms;
+    uint32_t stall_ms;
+} sewage_drain_t;
+
+static sewage_drain_t s_drain;
+
+void sewage_drain_begin(uint32_t now_ms)
+{
+    rt_memset(&s_drain, 0, sizeof(s_drain));
+    s_drain.started = 1U;
+    s_drain.begin_ms = now_ms;
+    s_drain.diag_ms = now_ms;
+    s_drain.last_ms = now_ms;
+}
+
+uint8_t sewage_drain_update(uint32_t now_ms, float amp, uint8_t commanded_on)
+{
+    uint32_t dt = 0U;
+
+    if (s_drain.started == 0U) {
+        return 0U;
+    }
+    dt = now_ms - s_drain.last_ms;
+    s_drain.last_ms = now_ms;
+
+    /* ★ 主动停泵(保活复位)期间: 不做任何判定。
+     *   否则 "每 60 s 主动停 5 s" 会被当成一次抽空循环, 也会被当成"泵停了"。 */
+    if (commanded_on == 0U) {
+        s_drain.dipped = 0U;
+        s_drain.stall_ms = 0U;
+        if (s_drain.stall_reported != 0U) {
+            s_drain.stall_reported = 0U;
+            s_drain.stalled = 0U;
+            work_fault_clear(WORK_DEV_SEWAGE_PUMP);
+        }
+        return 0U;
+    }
+
+    if (amp > SEWAGE_DRAIN_ARM_A) {
+        if (s_drain.dipped != 0U) {
+            s_drain.cycles++;
+            s_drain.dipped = 0U;
+        }
+        s_drain.armed = 1U;
+        s_drain.stall_ms = 0U;
+        if (s_drain.stall_reported != 0U) {
+            s_drain.stall_reported = 0U;
+            s_drain.stalled = 0U;
+            work_fault_clear(WORK_DEV_SEWAGE_PUMP);
+        }
+    } else if (amp < SEWAGE_DRAIN_OFF_A) {
+        if (s_drain.armed != 0U) {
+            s_drain.dipped = 1U;
+        }
+        /* ★ 命令 ON 却持续没电流 -> 泵彻底停了(干抽保护锁死/断线),
+         *   这不是"抽空", 要报故障。 */
+        s_drain.stall_ms += dt;
+        if ((s_drain.stall_ms >= SEWAGE_DRAIN_STALL_MS) &&
+            (s_drain.stall_reported == 0U)) {
+            s_drain.stalled = 1U;
+            s_drain.stall_reported = 1U;
+            rt_kprintf("[Drain] pump STALLED (commanded ON, no current for %u ms)\r\n",
+                       (unsigned)s_drain.stall_ms);
+            work_fault_report(WORK_DEV_SEWAGE_PUMP, WORK_PROB_DRY_RUN);
+        }
+    } else {
+        s_drain.stall_ms = 0U;
+    }
+
+    if ((now_ms - s_drain.diag_ms) >= SEWAGE_DRAIN_DIAG_MS) {
+        s_drain.diag_ms = now_ms;
+        rt_kprintf("[Drain] amp=%u mA cycles=%u stalled=%u elapsed=%u s\r\n",
+                   (unsigned)((amp * 1000.0f) + 0.5f),
+                   (unsigned)s_drain.cycles, (unsigned)s_drain.stalled,
+                   (unsigned)((now_ms - s_drain.begin_ms) / 1000U));
+    }
+
+    if (((now_ms - s_drain.begin_ms) >= SEWAGE_DRAIN_MIN_MS) &&
+        (s_drain.cycles >= SEWAGE_DRAIN_CYCLES)) {
+        s_drain.started = 0U;
+        return 1U;
+    }
+    return 0U;
+}
+
+void sewage_drain_end(void)
+{
+    s_drain.started = 0U;
+}
+
+uint8_t sewage_drain_cycles(void)
+{
+    return s_drain.cycles;
+}
+
+uint8_t sewage_drain_is_stalled(void)
+{
+    return s_drain.stalled;
+}
 
 /* ========================================================================== */
 /*          手动换水逻辑宏定义（分支A和分支B共用）                               */
@@ -61,6 +335,8 @@ do { \
 				(unsigned)change_plan.backwater_sec, (unsigned)change_plan.circulation_sec, \
 				(unsigned)change_plan.final_rinse_sec); \
 			g_change_water_active = 1U; \
+			g_change_water_drained = 0U; \
+			g_stage5_circ_power = 700U; \
 			timeout = 0; \
 			if(change_plan.short_mode != 0U){ \
 				Filter_Valve_ON; \
@@ -80,7 +356,7 @@ do { \
 		case 1:{						/* 等待5秒后开启排污泵 */ \
 			rt_kprintf("ChangeWater_state = %d\r\n",ChangeWater_state); \
 			timeout++; \
-			if(timeout >= 5){ \
+			if(timeout >= CW()->change_valve_wait_sec){ \
 				timeout = 0; \
 				Sewage_pump_ON;				/* 打开排污泵 */ \
 				ChangeWater_state = 2; \
@@ -89,15 +365,7 @@ do { \
 		case 2:{						/* 排水 */ \
 			rt_kprintf("ChangeWater_state = %d, timeout = %d\r\n",ChangeWater_state,timeout); \
 			timeout++; \
-			if((timeout > 0) && ((timeout - 55) % 60 == 0)){ \
-				rt_kprintf("pumpoff\r\n"); \
-				Sewage_pump_OFF; \
-			} \
-			if(timeout % 60 == 0){ \
-				rt_kprintf("pumpon\r\n"); \
-				Sewage_pump_ON; \
-			} \
-			if(timeout >= change_plan.backwater_sec){ \
+			if((g_change_water_drained != 0U) || (timeout >= change_plan.backwater_sec)){ \
 				Back_water_UP;			/* 单独开回水阀(DC4) */ \
 				rt_kprintf("ChangeWater_state = %d [Manual timeout=%d backwater UP]\r\n",ChangeWater_state,timeout); \
 				ChangeWater_state = 3; \
@@ -106,16 +374,9 @@ do { \
 		case 3:{						/* 开启循环泵前准备 */ \
 			rt_kprintf("ChangeWater_state = %d, timeout = %d\r\n",ChangeWater_state,timeout); \
 			timeout++; \
-			if((timeout > 0) && ((timeout - 55) % 60 == 0)){ \
-				rt_kprintf("pumpoff\r\n"); \
-				Sewage_pump_OFF; \
-			} \
-			if(timeout % 60 == 0){ \
-				rt_kprintf("pumpon\r\n"); \
-				Sewage_pump_ON; \
-			} \
-			if(timeout >= change_plan.circulation_sec){ \
-				Circulating_pump(700);	/* 启循环泵 */ \
+			if((g_change_water_drained != 0U) || (timeout >= change_plan.circulation_sec)){ \
+				g_stage5_circ_power = 700U;	/* 阶段5 起始档位; 跟不上再提 */ \
+				Circulating_pump(g_stage5_circ_power); \
 				pump2(700); \
 				rt_kprintf("ChangeWater_state = %d [Manual timeout=%d pump1(500)]\r\n",ChangeWater_state,timeout); \
 				ChangeWater_state = 4; \
@@ -124,15 +385,7 @@ do { \
 		case 4:{						/* 组合抽水与冲洗阶段 */ \
 			rt_kprintf("ChangeWater_state = %d, timeout = %d\r\n",ChangeWater_state,timeout); \
 			timeout++; \
-			if((timeout > 0) && ((timeout - 55) % 60 == 0)){ \
-				rt_kprintf("pumpoff\r\n"); \
-				Sewage_pump_OFF; \
-			} \
-			if(timeout % 60 == 0){ \
-				rt_kprintf("pumpon\r\n"); \
-				Sewage_pump_ON; \
-			} \
-			if((timeout > 0) && ((timeout - 150) % 100 <= 50)){ \
+			if((timeout > CW()->change_pulse_start_sec) && (((timeout - CW()->change_pulse_start_sec) % CW()->change_pulse_period_sec) <= CW()->change_pulse_on_sec)){ \
 				Wash_pump_UP; \
 			} else { \
 				Wash_pump_Down; \
@@ -153,7 +406,7 @@ do { \
 			if(timeout >= change_plan.final_rinse_sec){ \
 				Wash_pump_Down;			/* 修正：关闭反冲洗泵 */ \
 				rt_kprintf("ChangeWater_state = %d\r\n",ChangeWater_state); \
-				if(CGQ1 == 0||timeout>=300){			/* 检测到高水位 */ \
+				if(SENSOR_PUMP_BAY == 0||timeout>=300){			/* 检测到高水位 */ \
 					start_flag = 0; \
 					aliot_data.Change_Water.ChangeWater = 0; \
 					g_change_water_active = 0U; \
@@ -207,7 +460,7 @@ void ChangeWater_entry(void *parameter){
 			aliot_data.Change_Water.ChangeWater == 0 &&
 			aliot_data.Change_Water.One_Change_Water_Time > 0){
 			PH_OutTime++;
-			if(PH_OutTime > 30){
+			if(PH_OutTime > CW()->change_ph_trigger_sec){
 				PH_OutTime = 0;
 				aliot_data.Change_Water.ChangeWater = 1;
 				Aliyun_Property_Reported("{\"ChangeWater\":1}");
@@ -296,7 +549,7 @@ void ChangeWater_entry(void *parameter){
 				case 1:{						//等待5秒后开强排阀
 					rt_kprintf("ChangeWater_state = %d\r\n",ChangeWater_state);
 					timeout++;
-					if(timeout >= 5){
+					if(timeout >= CW()->change_valve_wait_sec){
 						timeout = 0;
 						Filter_Valve_ON;			//打开强排电子球阀
 						ChangeWater_state = 2;
@@ -305,7 +558,7 @@ void ChangeWater_entry(void *parameter){
 				case 2:{						//等待5秒后开排污泵
 					rt_kprintf("ChangeWater_state = %d\r\n",ChangeWater_state);
 					timeout++;
-					if(timeout >= 5){
+					if(timeout >= CW()->change_valve_wait_sec){
 						timeout = 0;
 						Sewage_pump_ON;				//打开排污泵
 						ChangeWater_state = 3;
@@ -325,7 +578,7 @@ void ChangeWater_entry(void *parameter){
 				case 4:{						//等待5秒后开循环泵，进入补水阶段
 					rt_kprintf("ChangeWater_state = %d\r\n",ChangeWater_state);
 					timeout++;
-					if(timeout >= 5){
+					if(timeout >= CW()->change_valve_wait_sec){
 						timeout = 0;
 						Circulating_pump(sched_mod_gear(&aliot_data, SCHED_MOD_CIRCULATION) * 100 + (sched_mod_gear(&aliot_data, SCHED_MOD_CIRCULATION) > 0 ? 300 : 0));
 						ChangeWater_state = 5;
@@ -333,13 +586,13 @@ void ChangeWater_entry(void *parameter){
 				}break;
 				case 5:{						//补水阶段：检测清水仓水位
 					rt_kprintf("ChangeWater_state = %d [Saltwater - Refill]\r\n",ChangeWater_state);
-					if(CGQ1 == 0){		//清水仓不在高水位
+					if(SENSOR_PUMP_BAY == 0){		//清水仓不在高水位
 						Water_replenish_Valve_ON;
 						ChangeWater_state = 6;
 					}
 				}break;
 				case 6:{						//等待补水到高水位
-					if(CGQ1 == 1){		//检测到高水位
+					if(SENSOR_PUMP_BAY == 1){		//检测到高水位
 						Water_replenish_Valve_OFF;
 						start_flag = 0;
 						aliot_data.Change_Water.ChangeWater = 0;
@@ -366,9 +619,9 @@ void ChangeWater_entry(void *parameter){
 			}
 		}else{
 			// 日常蒸发补水
-			if(CGQ1 == 0 && start_flag == 0){
+			if(SENSOR_PUMP_BAY == 0 && start_flag == 0){
 				Water_replenish_Valve_ON;
-			}else if(CGQ1 == 1){
+			}else if(SENSOR_PUMP_BAY == 1){
 				Water_replenish_Valve_OFF;
 			}
 			
@@ -386,6 +639,47 @@ void ChangeWater_entry(void *parameter){
 		}
 #endif
 		
+		/* 排污泵"抽一下停一下"检测(2026-11-06)
+		 *   阶段 2/3(纯排水): 检出 = 抽干了 -> 提前进入下一步;
+		 *   阶段 5(边进边排): 检出 = 补水跟不上 -> 循环泵提一档(70%->80%->...->100%)。
+		 *   ★ 两个阶段的动作不同, 不能混用。 */
+		if ((ChangeWater_state == 2U) || (ChangeWater_state == 3U)) {
+			if (s_drain.started == 0U) {
+				sewage_drain_begin(HAL_GetTick());
+			}
+			if (sewage_drain_update(HAL_GetTick(),
+				dc_current_get_avg(DC_CURRENT_DC3), 1U) != 0U) {
+				g_change_water_drained = 1U;
+				rt_kprintf("[Drain] DRAINED -> advance to next stage\r\n");
+			}
+		} else if (ChangeWater_state == 4U) {
+			/* 阶段 5: 补水跟不上(排污泵又开始抽停) -> 循环泵逐级提档 */
+			if (s_drain.started == 0U) {
+				sewage_drain_begin(HAL_GetTick());
+			}
+			if (sewage_drain_update(HAL_GetTick(),
+				dc_current_get_avg(DC_CURRENT_DC3), 1U) != 0U) {
+				if (g_stage5_circ_power < 1000U) {
+					g_stage5_circ_power += 100U;
+					if (g_stage5_circ_power > 1000U) {
+						g_stage5_circ_power = 1000U;
+					}
+					Circulating_pump(g_stage5_circ_power);
+					rt_kprintf("[Drain] refill lagging -> circulation %u%%\r\n",
+						(unsigned)(g_stage5_circ_power / 10U));
+				}
+				sewage_drain_begin(HAL_GetTick());   /* 提档后重新观察一轮 */
+			}
+		} else {
+			sewage_drain_end();
+			g_change_water_drained = 0U;
+		}
+
+		/* 阶段上报(纯上报): 进行中报 state+1, 空闲报 0 */
+		work_stage_update(WORK_TASK_CHANGE_WATER,
+			((start_flag != 0U) || (aliot_data.Change_Water.ChangeWater != 0U))
+				? (uint8_t)(ChangeWater_state + 1U) : 0U);
+
 		rt_thread_mdelay(1000);
 	}
 }

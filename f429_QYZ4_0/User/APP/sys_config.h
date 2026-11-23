@@ -50,15 +50,15 @@
 * @brief 补水电子球阀控制宏（利用板载闲置 DC5 通道）
   * @note  严禁改动原有 DC1~DC4 定义，直接追加
   */
- #define Water_replenish_Valve_ON     DC5_ON     // 补水电子球阀开 (淡水补水/海水总补水)
- #define Water_replenish_Valve_OFF    DC5_OFF    // 补水电子球阀关
+ #define Water_replenish_Valve_ON     io_dc_write(DEV_DC_ROLE_REFILL_VALVE, 1U)     // 补水电子球阀开 (角色化, 默认 DC5)
+ #define Water_replenish_Valve_OFF    io_dc_write(DEV_DC_ROLE_REFILL_VALVE, 0U)    // 补水电子球阀关
  
  /**
 * @brief 反冲洗电子球阀控制宏（利用板载闲置 DC6 通道）
   * @note  用于魔方/淡水反冲洗阀控制
   */
-	#define Forced_Valve_ON            DC6_ON     // 强排电子球阀开 (魔方/淡水反冲洗阀)
- #define Forced_Valve_OFF           DC6_OFF    // 强排电子球阀关
+	#define Forced_Valve_ON            io_dc_write(DEV_DC_ROLE_BACKWASH_VALVE, 1U)     // 强排电子球阀开 (角色化, 默认 DC6)
+ #define Forced_Valve_OFF           io_dc_write(DEV_DC_ROLE_BACKWASH_VALVE, 0U)    // 强排电子球阀关
  
 /* ========================================================================== */
 /*                          DC 通道硬件映射总表                                */
@@ -81,17 +81,17 @@
 /*               注意：物理上复用造浪泵驱动,不是独立IO)                         */
 /*                                                                            */
 /* ========================================================================== */
- #define Wash_pump_UP      	 DC1_ON      // 反冲洗泵开
- #define Wash_pump_Down      DC1_OFF     // 反冲洗泵关
- 
- #define Filter_Valve_ON     DC2_ON      // 强排电子球阀开
- #define Filter_Valve_OFF    DC2_OFF     // 强排电子球阀关
- 
- #define Sewage_pump_ON      DC3_ON      // 排污泵开
- #define Sewage_pump_OFF     DC3_OFF     // 排污泵关
- 
- #define Back_water_UP       DC4_ON      // 回水电子球阀开
- #define Back_water_Down     DC4_OFF     // 回水电子球阀关
+ #define Wash_pump_UP        io_dc_write(DEV_DC_ROLE_WASH_PUMP, 1U)        // 反冲洗泵开(角色化, 默认 DC1)
+ #define Wash_pump_Down      io_dc_write(DEV_DC_ROLE_WASH_PUMP, 0U)        // 反冲洗泵关
+  
+ #define Filter_Valve_ON     io_dc_write(DEV_DC_ROLE_FILTER_VALVE, 1U)     // 强排电子球阀开(角色化, 默认 DC2)
+ #define Filter_Valve_OFF    io_dc_write(DEV_DC_ROLE_FILTER_VALVE, 0U)     // 强排电子球阀关
+  
+ #define Sewage_pump_ON      io_dc_write(DEV_DC_ROLE_SEWAGE_PUMP, 1U)      // 排污泵开(角色化, 默认 DC3)
+ #define Sewage_pump_OFF     io_dc_write(DEV_DC_ROLE_SEWAGE_PUMP, 0U)      // 排污泵关
+  
+ #define Back_water_UP       io_dc_write(DEV_DC_ROLE_BACKWATER_VALVE, 1U)  // 回水电子球阀开(角色化, 默认 DC4)
+ #define Back_water_Down     io_dc_write(DEV_DC_ROLE_BACKWATER_VALVE, 0U)  // 回水电子球阀关
  
 /* ========================================================================== */
 /*                                运行模式枚举                                  */

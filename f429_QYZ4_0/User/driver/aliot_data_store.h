@@ -38,7 +38,13 @@ extern "C" {
  *     段级星期/档位进了段字, 模块级只剩总开关+模块档位(6 模块 x 4 bit).
  *     sizeof 从 200 变成 192 —— record_size 能自动拦住旧记录区;
  *     但只要哪天改出"大小相同、布局不同"的版本, 仍然必须手动 bump. */
-#define ALIOT_STORE_VERSION           3U
+#define ALIOT_STORE_VERSION           4U
+/* v3 记录区: 老固件写的那套 192 字节布局. 升级到 v4 时**先按它读一遍再搬过来**,
+ * 否则用户存在设备里的加热棒/杀菌灯/水泵策略会在换固件时被清空.
+ * ★ 这个结构体是"历史快照", 永远不要再往里加字段/改顺序 —— 它描述的是旧 Flash
+ *   上真实存在过的字节布局, 不是"当前想要的样子". */
+#define ALIOT_STORE_VERSION_V3        3U
+#define ALIOT_STORE_RECORD_SIZE_V3    192U
 /* 找不到有效记录 */
 #define ALIOT_STORE_NOT_FOUND         0xFFFFFFFFUL
 /* 每槽额外开销: 4 字节 CRC */
@@ -320,6 +326,69 @@ static inline void aliot_data_sanitize(struct Aliot_data *data)
 	for (i = 0; i < SCHED_MOD_COUNT; i++) {
 		aliot_store_sanitize_module(data->modules[i].win);
 	}
+}
+
+/* ==========================================================================
+ * v3 -> v4 迁移(2026-11 设备配置上线)
+ *
+ * v4 在 struct Aliot_data 末尾追加了 dev_cfg_blob(设备配置), sizeof 从
+ * 192 变成 448 -> 版本头对不上 -> 按老逻辑会"整区作废走默认值",
+ * **用户存在设备里的加热棒/杀菌灯/水泵策略会全部消失**。
+ * 这不是不能接受的技术选择, 而是不能接受的用户体验: 一次 OTA 把
+ * 现场调好的定时全清掉, 现场会认为"升级把设备弄坏了"。
+ *
+ * 所以升级路径是: 先按 v3 的 192 字节布局读一条老记录(CRC 校验同样有效),
+ * 逐字段搬到新结构体, 配置 blob 留空(= 出厂默认), 再让上层照常落盘成 v4。
+ * ========================================================================== */
+
+/* v3 记录的字节布局快照. ★ 只读勿改: 它描述的是旧 Flash 上真实存在过的数据. */
+struct Aliot_data_v3 {
+	long long serverSendTime;
+	uint8_t WorkMode;
+	SchedModule modules[SCHED_MOD_COUNT];
+	uint32_t module_flags;
+	struct Change_Water_Data Change_Water;
+	struct Rinse_Data Rinse;
+	uint8_t DrainageCmd;
+	bool Filter_water;
+	bool Lack_water;
+	uint8_t FishType;
+	float TargetPH;
+	int TargetDO;
+	int TargetTemperature;
+	float Targetnitrite;
+	int Targetsalinity;
+	uint8_t Once_Rinse;
+};
+
+static inline void aliot_store_upgrade_v3_to_v4(const struct Aliot_data_v3 *old,
+												struct Aliot_data *now)
+{
+	uint8_t i;
+
+	if ((old == 0) || (now == 0)) {
+		return;
+	}
+	memset(now, 0, sizeof(*now));
+	now->serverSendTime = old->serverSendTime;
+	now->WorkMode = old->WorkMode;
+	for (i = 0; i < SCHED_MOD_COUNT; i++) {
+		now->modules[i] = old->modules[i];
+	}
+	now->module_flags = old->module_flags;
+	now->Change_Water = old->Change_Water;
+	now->Rinse = old->Rinse;
+	now->DrainageCmd = old->DrainageCmd;
+	now->Filter_water = old->Filter_water;
+	now->Lack_water = old->Lack_water;
+	now->FishType = old->FishType;
+	now->TargetPH = old->TargetPH;
+	now->TargetDO = old->TargetDO;
+	now->TargetTemperature = old->TargetTemperature;
+	now->Targetnitrite = old->Targetnitrite;
+	now->Targetsalinity = old->Targetsalinity;
+	now->Once_Rinse = old->Once_Rinse;
+	/* dev_cfg_blob 保持全 0 -> 魔数不匹配 -> dev_cfg 走"出厂默认" */
 }
 
 #ifdef __cplusplus

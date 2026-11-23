@@ -198,7 +198,25 @@ static void ota_abort(uint8_t *state, const char *why)
 
 	*state = 100;                     /* 挂起 OTA 任务, 等下一次云端下发 */
 }
-void OTA_entry(void *parameter){
+/* 2026-11-06: 分片边界校验。
+ * bSize 直接取自云端 JSON(json_analysis.c), 之前没有上限:
+ *   - data[bSize+1] 会越界读(数组只有 512)
+ *   - STMFLASH_Read(..., Test_buff, bSize) 与 memcmp 会写坏 Test_buff[512]
+ *   - fileLength==0 时进度计算除零(ARM 不异常, 但结果是错的)
+ * 协议上单包最多 256 字节, CRC 占 data[bSize]/data[bSize+1]。 */
+static int ota_chunk_valid(void)
+{
+    if((ota_data.bSize <= 0) || (ota_data.bSize > 256))
+    {
+        return 0;
+    }
+    if(ota_data.fileLength <= 0)
+    {
+        return 0;
+    }
+    return 1;
+}
+	void OTA_entry(void *parameter){
 	
 	uint8_t OTA_Status = 0;
 	uint8_t step = 0;
@@ -206,7 +224,8 @@ void OTA_entry(void *parameter){
 	uint32_t Current_download_Cont = 0;
 	rt_err_t result;
 	uint8_t Test_buff[512];				//测试缓冲区
-	uint8_t OTA_ERR = 0;
+
+uint8_t OTA_ERR = 0;
 	/* 上次上报的进度 step (1~100),用于避免每次 block 都上报 */
 	static uint8_t last_reported_step = 0;
 	rt_thread_suspend(OTA_APPID);	          		//挂起 OTA 任务
@@ -284,6 +303,12 @@ void OTA_entry(void *parameter){
 												  RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR,
 												  2000, NULL);
 						if(result == RT_EOK){
+							if(!ota_chunk_valid()){
+								rt_kprintf("\r\n[OTA] invalid chunk bSize=%d fileLength=%d, abort\r\n",
+									ota_data.bSize, ota_data.fileLength);
+								OTA_ERR = 1;
+								break;
+							}
 							crc16 = ota_data.data[ota_data.bSize + 1] <<8 | ota_data.data[ota_data.bSize];		//计算
 							if(calculate_crc16_ibm(ota_data.data,ota_data.bSize) == crc16){
 							rt_kprintf("\r\n校验 OK 写 flash");
@@ -339,6 +364,12 @@ void OTA_entry(void *parameter){
 												  RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR,
 											  2000, NULL);
 						if(result == RT_EOK){
+							if(!ota_chunk_valid()){
+								rt_kprintf("\r\n[OTA] invalid chunk bSize=%d fileLength=%d, abort\r\n",
+									ota_data.bSize, ota_data.fileLength);
+								OTA_ERR = 1;
+								break;
+							}
 							crc16 = ota_data.data[ota_data.bSize + 1] <<8 | ota_data.data[ota_data.bSize];		//计算
 							if(calculate_crc16_ibm(ota_data.data,ota_data.bSize) == crc16){
 							rt_kprintf("\r\n校验 OK 写 flash");

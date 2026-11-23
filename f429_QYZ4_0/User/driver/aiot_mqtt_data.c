@@ -1,4 +1,4 @@
-﻿#include "aiot_mqtt_data.h"
+#include "aiot_mqtt_data.h"
 #include "main.h"
 #include "rtthread.h"
 #include <stdlib.h>
@@ -15,14 +15,21 @@ volatile uint8_t g_ota_in_progress = 0;
 /* ★ topic 里的产品键/设备名都是运行时值:
    网关(ESP32-S3)用 BLE 下发的三元组连阿里云, 并把**设备标识**同步过来;
    这里只拼 topic, 不再持有 secret. 第一个 %%s = product_key, 第二个 %%s = device_name */
-#define MQTT_PROPERTY           		"/sys/%s/%s/thing/event/property/post"		//设备属性上报
-#define MQTT_OTA_VERSION_REPORT			"/ota/device/inform/%s/%s"					//设备版本上报
-#define MQTT_OTA_PROGRESS					"/ota/device/progress/%s/%s"				//OTA升级进度上报
-#define MQTT_OTA_MESSAGE					"/sys/%s/%s/thing/ota/firmware/get"		//设备请求OTA升级包信息
-#define MQTT_OTA_DOWNLOAD					"/sys/%s/%s/thing/file/download"			//设备请求下载文件分片
-#define MQTT_GET_NTP						"/ext/ntp/%s/%s/request"					//获取系统时间
+/* ★ 2026-10-30: 云端 topic 模板**全部搬到网关(ESP32-S3)那边**了.
+ *   这里原来有 6 个 topic 模板(property/版本/OTA进度/OTA请求/OTA分片/NTP),
+ *   全部用 user_data 里的 product_key/device_name 拼 —— 而 Flash 那份记录
+ *   可能是旧的甚至结构体布局不兼容, 实测拼出 214 字符的畸形 topic,
+ *   snprintf 静默截断 -> 上报全被丢掉, 云端什么都没有.
+ *   现在: STM32 只发内容(kind + payload), 网关拼 topic 和信封后发布.
+ */
 
 struct Aliot_mqtt_reception aliot_mqtt_reception;
+
+/* ★ 连接数据(Flash 扇区 2)是否已经从 Flash 读进 RAM。
+ *   read_connect_data() 读完置 1。往 User_data 里写东西并落盘的模块
+ *   (如 DC 零点标定)必须先检查它 —— 否则会把没读出来的 user_data 写回 Flash,
+ *   把 SSID/密码/product key 一起抹掉。 */
+volatile uint8_t g_connect_data_ready = 0U;
 
 struct Aliot_data aliot_data;
 
@@ -182,6 +189,10 @@ void save_connect_data(struct User_data* user_data){
 
 void read_connect_data(struct User_data* user_data){		//只有开机的时侯读用
 	STMFLASH_Read(FLASH_SEVE_CONNECT_DATA_ADDR,(uint8_t *)user_data,sizeof(*user_data));
+	/* ★ 连接数据已就绪标志: 其它模块(如 DC 零点标定)要往 User_data 里写东西
+	 *   并落盘时, 必须先确认这里已经读过 —— 否则会把还没读出来的 user_data
+	 *   (SSID/密码/product key 全是 0)写回 Flash, 把配网信息抹掉。 */
+	g_connect_data_ready = 1U;
 }
 
 /* Flash 记录区读取回调: offset 相对记录区起点 */
@@ -303,6 +314,37 @@ rt_err_t save_aiot_data(struct Aliot_data *data)
 	return result;
 }
 
+/* v3 -> v4 升级: 设备配置(dev_cfg_blob)上线后 Aliot_data 从 192 变 448 字节.
+ * 照原逻辑这里会"版本对不上 -> 整区作废 -> 走默认值", 用户现场调好的
+ * 加热棒/杀菌灯/水泵策略会被一次 OTA 全清掉. 所以先按 v3 的布局读一条老记录
+ * 搬过来(CRC 一样校验), 配置 blob 留空(= 出厂默认), 再让上层落成 v4。
+ * 返回 1 = 迁移成功. */
+static struct Aliot_data_v3 s_aliot_v3_buf;
+
+static uint8_t aliot_store_try_migrate_v3(struct Aliot_data *data)
+{
+	struct Aliot_store_header old_header;
+	uint32_t latest;
+
+	STMFLASH_Read(FLASH_SEVE_USER_DATA_ADDR, (uint8_t *)&old_header, sizeof(old_header));
+	if ((old_header.magic != ALIOT_STORE_MAGIC)
+		|| (old_header.version != (uint16_t)ALIOT_STORE_VERSION_V3)
+		|| (old_header.record_size != (uint16_t)ALIOT_STORE_RECORD_SIZE_V3)) {
+		return 0U;
+	}
+	latest = aliot_store_find_latest_valid(aliot_flash_record_read,
+									(void *)(uintptr_t)FLASH_SEVE_USER_DATA_RECORD_ADDR,
+									FLASH_SEVE_USER_DATA_RECORD_SIZE,
+									(uint16_t)ALIOT_STORE_RECORD_SIZE_V3, &old_header,
+									(uint8_t *)&s_aliot_v3_buf);
+	if (latest == ALIOT_STORE_NOT_FOUND) {
+		return 0U;
+	}
+	aliot_store_upgrade_v3_to_v4(&s_aliot_v3_buf, data);
+	aliot_data_sanitize(data);
+	return 1U;
+}
+
 /* 开机读回. 版本头不匹配 => 旧记录步进不同, 整区作废走干净默认值,
  * 绝不把错位垃圾(随机 days_mask / time_param)当成有效策略.
  * 头匹配 => 从最新槽往回找第一条 CRC 通过的记录: 写 Flash 掉电留下的半条记录
@@ -318,6 +360,12 @@ void read_aiot_data(struct Aliot_data *data)
 	}
 	STMFLASH_Read(FLASH_SEVE_USER_DATA_ADDR, (uint8_t *)&header, sizeof(header));
 	if (aliot_store_header_valid(&header, (uint16_t)record_size) == 0U) {
+		if (aliot_store_try_migrate_v3(data) != 0U) {
+			rt_kprintf("[FLASH] v3 -> v4 migrated: strategies kept, device config = factory default\r\n");
+			/* ★ 故意**不**更新 aliot_data_saved: 让 Local_Save / main() 尽快把
+			 *   这份数据写成 v4 记录. 掉电也不会丢(下次开机还能再迁一次). */
+			return;
+		}
 		rt_kprintf("[FLASH] aliot data version/size mismatch (magic=%08X ver=%d size=%d), defaults applied\r\n",
 					header.magic, (int)header.version, (int)header.record_size);
 		aliot_data_apply_defaults(data);
@@ -364,71 +412,104 @@ rt_err_t aliot_data_save_now(struct Aliot_data *data)
 	return save_aiot_data(data);
 }
 
-static rt_err_t mqtt_enqueue_copy(const char *topic, const char *data)
+/* ★ 云端上报入队(2026-10-30): 队列里只带 **kind + 内容**, 不再带 topic.
+ *   凭据的权威副本在网关(ESP32-S3)那边, topic 与信封都由网关拼 ——
+ *   STM32 这份 Flash 里的 pk/dn 可能是旧的甚至结构体布局不兼容,
+ *   实测拼出 214 字符的畸形 topic, snprintf 静默截断 -> 上报全被丢掉. */
+static rt_err_t mqtt_enqueue_report(uint8_t kind, const char *payload)
 {
 	uint32_t send_data[4];
-	void *topic_P;
-	void *data_P;
-	uint16_t topic_size;
-	uint16_t data_size;
+	char *payload_P;
+	uint16_t payload_size;
 	rt_err_t result;
 
-	if (Aliot_DATA_MQ == RT_NULL || topic == RT_NULL || data == RT_NULL) {
+	if (Aliot_DATA_MQ == RT_NULL) {
 		return -RT_ERROR;
 	}
-	topic_size = (uint16_t)(strlen(topic) + 1U);
-	data_size = (uint16_t)(strlen(data) + 1U);
-	topic_P = rt_malloc(topic_size);
-	if (topic_P == RT_NULL) {
-		rt_kprintf("[MQTT] topic allocation failed\r\n");
+	if (payload == RT_NULL) {
+		payload = "";
+	}
+	payload_size = (uint16_t)(strlen(payload) + 1U);
+	payload_P = rt_malloc(payload_size);
+	if (payload_P == RT_NULL) {
+		rt_kprintf("[MQTT] payload allocation failed\r\n");
 		return -RT_ENOMEM;
 	}
-	data_P = rt_malloc(data_size);
-	if (data_P == RT_NULL) {
-		rt_free(topic_P);
-		rt_kprintf("[MQTT] data allocation failed\r\n");
-		return -RT_ENOMEM;
-	}
-	memcpy(topic_P, topic, topic_size);
-	memcpy(data_P, data, data_size);
-	send_data[0] = (uint32_t)topic_P;
-	send_data[1] = topic_size;
-	send_data[2] = (uint32_t)data_P;
-	send_data[3] = data_size;
+	memcpy(payload_P, payload, payload_size);
+	send_data[0] = (uint32_t)kind;
+	send_data[1] = 0U;
+	send_data[2] = (uint32_t)payload_P;
+	send_data[3] = (uint32_t)payload_size;
 	result = rt_mq_send(Aliot_DATA_MQ, send_data, sizeof(send_data));
 	if (result != RT_EOK) {
-		rt_free(topic_P);
-		rt_free(data_P);
+		rt_free(payload_P);
 		rt_kprintf("[MQTT] queue full, report dropped (%d)\r\n", result);
 	}
 	return result;
 }
 
+/* ★ 长文本分块打印(2026-10-30):
+ *   控制台缓冲 RT_CONSOLEBUF_SIZE 已经是 512 字节, 但 rt_kprintf 一次只输出这么多,
+ *   **超长 JSON 会被静默截断成半截** —— 现场看到的"日志断在半路 / 两行粘连"
+ *   就是这个(不是抄日志抄漏的). 这里按块输出, 保证整条报文一个字符不缺.
+ *   顺带: 一次只吐 95 个字符, 就算控制台缓冲以后被改回 128 也不会再截断. */
+void aiot_print_long(const char *tag, const char *text)
+{
+	char chunk[96];
+	uint16_t index;
+	uint16_t length;
+	uint16_t offset = 0U;
+
+	if ((tag == RT_NULL) || (text == RT_NULL)) {
+		return;
+	}
+	length = (uint16_t)strlen(text);
+	rt_kprintf("%s", tag);
+	while (offset < length) {
+		uint16_t take = (uint16_t)(((length - offset) > (uint16_t)(sizeof(chunk) - 1U)) ?
+								   (uint16_t)(sizeof(chunk) - 1U) : (length - offset));
+		for (index = 0U; index < take; index++) {
+			chunk[index] = text[offset + index];
+		}
+		chunk[take] = '\0';
+		rt_kprintf("%s", chunk);
+		offset = (uint16_t)(offset + take);
+	}
+	rt_kprintf("\r\n");
+}
+
 void Aliyun_Property_Reported(const char *data){
+	/* ★ 诊断日志(2026-10-29): 以前没连上云时是**完全静默丢弃**, 现场只看到
+	 *   "阿里云什么上报都没有", 根本分不清是"没发出去"还是"云端丢的".
+	 *   现在限频打一条: 上报被丢 = STM32 还没收到 ESP32-S3 的 MQTT CONNECTED 事件,
+	 *   也就是链路或 MQTT 会话已经断了(去看 [LINK] status 那行). */
+	if(connect_status != 1){
+		static uint32_t report_drop_count = 0U;
+		report_drop_count++;
+		if((report_drop_count == 1U) || ((report_drop_count % 10U) == 0U)){
+			rt_kprintf("[MQTT] report dropped (%u): not connected (ESP32-S3 link/MQTT down)\r\n",
+						(unsigned)report_drop_count);
+		}
+		return;
+	}
 	if(connect_status == 1){
-		char Mqtt_topic[80] = {0};
-		char Mqtt_data[512] = {0};
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),MQTT_PROPERTY,user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
-		snprintf(Mqtt_data,sizeof(Mqtt_data),"{\"method\":\"thing.event.property.post\",\"params\":%s,\"version\":\"1.0\"}",data);
-		rt_kprintf("%s\r\n",Mqtt_data);
-		
-		mqtt_enqueue_copy(Mqtt_topic, Mqtt_data);
-		
-//		return esp8266_MQTTPUBRAW(Mqtt_topic,Mqtt_data,0);
+		if(data == RT_NULL){
+			rt_kprintf("[MQTT] report payload is NULL - dropped\r\n");
+			return;
+		}
+		/* ★ 2026-10-30: 只把 **params 内容**交给网关, topic 和信封由网关拼.
+		 *   以前这里用 user_data 的 pk/dn 拼 topic, 而 Flash 那份可能是坏的 ->
+		 *   snprintf 静默截断成畸形 topic, 上报全被丢掉(日志里能看到
+		 *   "report payload TOO LONG (topic=214 ...)"). */
+		aiot_print_long("[MQTT] ", data);
+		mqtt_enqueue_report(ESP32_S3_LINK_REPORT_PROPERTY, data);
 	}
 }
 
 void Aliyun_version_Reported(char *data){
 	if(connect_status == 1){
-		char Mqtt_topic[80] = {0};
-		char Mqtt_data[512] = {0};
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),MQTT_OTA_VERSION_REPORT,user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
-		snprintf(Mqtt_data,sizeof(Mqtt_data),"{\"id\": \"123\",\"params\":{\"version\":\"%s\"}}",data);
-//		HAL_UART_Transmit(&huart1,(uint8_t*)Mqtt_data,strlen(Mqtt_data),1000);
-		
-		mqtt_enqueue_copy(Mqtt_topic, Mqtt_data);
-		
-//		return esp8266_MQTTPUBRAW(Mqtt_topic,Mqtt_data,0);
+		/* ★ 只给版本号, 信封由网关拼 */
+		mqtt_enqueue_report(ESP32_S3_LINK_REPORT_VERSION, data);
 	}
 }
 /***
@@ -442,129 +523,80 @@ void Aliyun_version_Reported(char *data){
 **/
 void Aliyun_Progress_Reported(int data){
 	if(connect_status == 1){
-		char Mqtt_topic[80] = {0};
-		char Mqtt_data[512] = {0};
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),MQTT_OTA_PROGRESS,user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
-		snprintf(Mqtt_data,sizeof(Mqtt_data),"{\"params\":{\"step\":\"%d\"}}",data);
-//		HAL_UART_Transmit(&huart1,(uint8_t*)Mqtt_data,strlen(Mqtt_data),1000);
-		
-		mqtt_enqueue_copy(Mqtt_topic, Mqtt_data);
-//		esp8266_MQTTPUBRAW(Mqtt_topic,Mqtt_data,0);
+		/* ★ 只给 step, 信封由网关拼 */
+		char step[16] = {0};
+		snprintf(step,sizeof(step),"%d",data);
+		mqtt_enqueue_report(ESP32_S3_LINK_REPORT_OTA_PROGRESS, step);
 	}
 }
 
 void Aliyun_GET_OTA_DATA(void){
 	if(connect_status == 1){
-		char Mqtt_topic[80] = {0};
-		char Mqtt_data[512] = {0};
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),MQTT_OTA_MESSAGE,user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
-		snprintf(Mqtt_data,sizeof(Mqtt_data),"{\"version\":\"1.0\",\"params\":{},\"method\":\"thing.ota.firmware.get\"}");
-//		HAL_UART_Transmit(&huart1,(uint8_t*)Mqtt_data,strlen(Mqtt_data),1000);
-
-		mqtt_enqueue_copy(Mqtt_topic, Mqtt_data);
-//		esp8266_MQTTPUBRAW(Mqtt_topic,Mqtt_data,0);
+		/* ★ 无载荷, topic/信封全由网关拼 */
+		mqtt_enqueue_report(ESP32_S3_LINK_REPORT_OTA_GET, "");
 	}
 }
 
 void Aliyun_OTA_Download_Reported(long streamId,long size,long offset){
 	if(connect_status == 1){
-		char Mqtt_topic[80] = {0};
-		char Mqtt_data[512] = {0};
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),MQTT_OTA_DOWNLOAD,user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
-		snprintf(Mqtt_data,sizeof(Mqtt_data),"{\"version\":\"1.0\",\"params\":{\"fileInfo\":{\"streamId\":%ld,\"fileId\":1},\"fileBlock\":{\"size\":%ld,\"offset\":%ld}}}",streamId,size,offset);
-//		HAL_UART_Transmit(&huart1,(uint8_t*)Mqtt_data,strlen(Mqtt_data),1000);
-		
-		
-		
-		mqtt_enqueue_copy(Mqtt_topic, Mqtt_data);
-		
-//		esp8266_MQTTPUBRAW(Mqtt_topic,Mqtt_data,0);
+		char file_info[256] = {0};
+		/* ★ 只给 fileInfo 内容, 信封由网关拼 */
+		snprintf(file_info,sizeof(file_info),
+				 "{\"fileInfo\":{\"streamId\":%ld,\"fileId\":1},\"fileBlock\":{\"size\":%ld,\"offset\":%ld}}",
+				 streamId,size,offset);
+		mqtt_enqueue_report(ESP32_S3_LINK_REPORT_OTA_DOWNLOAD, file_info);
 	}
 }
 
 void Aliyun_Subscribe_OTA(void){
-	if(connect_status == 1){
-		char Mqtt_topic[80] = {0};
-		
-/* 先取消息之前的订阅,避免订阅迁移超过长度限制 */
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),"/ota/device/upgrade/%s/%s",user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
-		esp32_s3_link_unsubscribe(Mqtt_topic);
-		rt_thread_mdelay(50);
-		
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),"/sys/%s/%s/thing/file/download_reply",user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
-		esp32_s3_link_unsubscribe(Mqtt_topic);
-		rt_thread_mdelay(50);
-		
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),"/sys/%s/%s/thing/ota/firmware/get_reply",user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
-		esp32_s3_link_unsubscribe(Mqtt_topic);
-		rt_thread_mdelay(50);
-		
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),"/sys/%s/%s/thing/service/property/set",user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
-		esp32_s3_link_unsubscribe(Mqtt_topic);
-		rt_thread_mdelay(50);
-		
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),"/ext/ntp/%s/%s/response",user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
-		esp32_s3_link_unsubscribe(Mqtt_topic);
-		rt_thread_mdelay(50);
-		
-/* 重新订阅 - 修复OTA接收问题:需要订阅 /ota/device/upgrade topic */
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),"/ota/device/upgrade/%s/%s",user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
-		esp32_s3_link_subscribe(Mqtt_topic,0);
-		rt_thread_mdelay(100);
-		
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),"/sys/%s/%s/thing/file/download_reply",user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
-		esp32_s3_link_subscribe(Mqtt_topic,0);
-		rt_thread_mdelay(100);
-		
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),"/sys/%s/%s/thing/ota/firmware/get_reply",user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
-		esp32_s3_link_subscribe(Mqtt_topic,0);
-		rt_thread_mdelay(100);
-		
-/* 订阅物模型属性设置topic - 用于接收阿里云下发的设备控制命令 */
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),"/sys/%s/%s/thing/service/property/set",user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
-		esp32_s3_link_subscribe(Mqtt_topic,0);
-		rt_thread_mdelay(100);
-		
-/* 订阅NTP时间响应topic */
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),"/ext/ntp/%s/%s/response",user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
-		esp32_s3_link_subscribe(Mqtt_topic,0);
+	/* ★ 2026-10-30: **订阅全部由网关(ESP32-S3)负责**, 这里不再发订阅帧.
+	 *   原因: product key / device name 的权威副本在网关那边; STM32 这份
+	 *   Flash 记录可能是旧的甚至结构体布局不兼容 —— 实测拼出来的是
+	 *   "/sys/" + 一堆空白, 订阅"成功"但永远收不到任何消息.
+	 *   网关在 MQTT 连上后自己订阅全部下行 topic(见 gateway_main.c 的
+	 *   mqtt_subscribe_downlink), 与本函数无关.
+	 *   (这个函数还会被 30 秒一次的自愈路径调用, 所以只打一次, 别刷屏) */
+	static uint8_t notified = 0U;
+	if (notified == 0U) {
+		notified = 1U;
+		rt_kprintf("[MQTT] subscribe is handled by the ESP32-S3 gateway\r\n");
 	}
+}
+/* ★ 只订阅、不退订(2026-10-30): 同上, 订阅已由网关负责, 这里不再发订阅帧. */
+void Aliyun_Subscribe_Downlink(void){
+	/* 周期重订阅的自愈动作也一并交给网关(网关在重连时会自己重新订阅). */
 }
 void Aliyun_GET_NTP(void){
 	if(connect_status == 1){
-		char Mqtt_topic[80] = {0};
-		char Mqtt_data[100] = {0};
 		rt_thread_mdelay(50);
-		snprintf(Mqtt_topic,sizeof(Mqtt_topic),MQTT_GET_NTP,user_data.EXAMPLE_PRODUCT_KEY,user_data.EXAMPLE_DEVICE_NAME);
-		snprintf(Mqtt_data,sizeof(Mqtt_data),"{\"deviceSendTime\":\"1571724098000\"}");
-//		HAL_UART_Transmit(&huart1,(uint8_t*)Mqtt_data,strlen(Mqtt_data),1000);
-		
-		mqtt_enqueue_copy(Mqtt_topic, Mqtt_data);
-		
-//		esp8266_MQTTPUBRAW(Mqtt_topic,Mqtt_data,0);
+		/* ★ 无载荷, topic/信封全由网关拼 */
+		mqtt_enqueue_report(ESP32_S3_LINK_REPORT_NTP, "");
 	}
 }
 void Aliot_entry(void *parameter){
 	rt_err_t result;
 	uint32_t data[4];
-	void *topic_P;
-	void *data_P;
+	char *payload_P;
 
 	while(1){
-result = rt_mq_recv(Aliot_DATA_MQ,data,16,RT_WAITING_FOREVER);			//从接收队列中获取数据
-		if(result == RT_EOK){
-			topic_P = (void *)data[0];
-			data_P = (void *)data[2];
-			if(esp32_s3_link_publish((const char *)topic_P, (const uint8_t *)data_P, strlen((const char *)data_P), 0) != RT_EOK){
-				rt_thread_mdelay(100);
-				if(esp32_s3_link_publish((const char *)topic_P, (const uint8_t *)data_P, strlen((const char *)data_P), 0) != RT_EOK ){
-					rt_thread_mdelay(100);
-					esp32_s3_link_publish((const char *)topic_P, (const uint8_t *)data_P, strlen((const char *)data_P), 0);
-				}
-			}
-			rt_free(topic_P);//閲婃斁鍐呭瓨
-			rt_free(data_P);//閲婃斁鍐呭瓨
+	result = rt_mq_recv(Aliot_DATA_MQ,data,16,RT_WAITING_FOREVER);			//从接收队列中获取数据
+	if(result == RT_EOK){
+		/* ★ 队列里只有 kind + 内容(2026-10-30): topic 和信封由网关拼 */
+		uint8_t kind = (uint8_t)data[0];
+		uint16_t payload_size = (uint16_t)data[3];
+		payload_P = (char *)data[2];
+		if(payload_size > 0U){
+			payload_size--;	/* 去掉结尾的 0 */
 		}
+		if(esp32_s3_link_report(kind, payload_P, payload_size) != RT_EOK){
+			rt_thread_mdelay(100);
+			if(esp32_s3_link_report(kind, payload_P, payload_size) != RT_EOK ){
+				rt_thread_mdelay(100);
+				esp32_s3_link_report(kind, payload_P, payload_size);
+			}
+		}
+		rt_free(payload_P);
+	}
 	}
 }
 int Aliot_APP_init(void){

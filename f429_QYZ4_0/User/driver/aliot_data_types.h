@@ -53,6 +53,7 @@ extern "C" {
 
 #include <stdint.h>
 #include <stdbool.h>
+#include "dev_cfg.h"      /* struct Dev_cfg / DEV_CFG_BLOB_SIZE / DEV_CFG_MAGIC */
 
 /* 每个模块支持的时间窗数量(云端 time_param_1..5) */
 #define SCHED_WINDOW_COUNT 5
@@ -143,6 +144,13 @@ struct Aliot_data {
   float Targetnitrite;  // 目标亚硝酸盐
   int Targetsalinity;   // 目标盐度
 	uint8_t Once_Rinse;      // 一次性冲洗（只开冲洗泵，不开排污、不关循环泵），App 点击即触发一次
+  /* ===== v4 追加: 设备配置(可下发/断电保持) =====
+   * ★ 存的是 dev_cfg.c 的 TLV blob, 不是结构体本身:
+   *     1) 以后加配置项只需要改 dev_cfg 的项表, 不必再动 Flash 布局;
+   *     2) blob 里带魔数 + 版本, 读不出来就走"出厂默认"(= 旧固件写死的那份),
+   *        所以老设备升级上来行为不变.
+   * ★ 它随策略记录一起原子落盘(同一条记录、同一个 CRC), 见 aliot_data_store.h. */
+  uint8_t dev_cfg_blob[DEV_CFG_BLOB_SIZE];
 };
 
 /* ==========================================================================

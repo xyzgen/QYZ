@@ -348,6 +348,14 @@ void rt_cjson_tools_example1_entry(void *p)
 					char reply_data[400] = {'\0'};
 					rt_kprintf("params: -------------------\r\n");
 					cJSON *object = cJSON_GetObjectItem(json, "params");
+					/* ★ 2026-11: 设备配置下发(先于业务属性处理, 这样同一条报文里
+					 *   "先改冲洗时间再生效"的顺序是确定的).
+					 *   DeviceConfig 既可以是对象(云端结构体/蓝牙裸 JSON),
+					 *   也可以是字符串(云端把一个 string 属性当 JSON 文本用).
+					 *   解析/校验/落盘/回执全在 dev_cfg_store.c, 这里只转发。 */
+					if(cJSON_HasObjectItem(object,"DeviceConfig")){
+						dev_cfg_handle_property(cJSON_GetObjectItem(object, "DeviceConfig"), 0U);
+					}
 if(cJSON_HasObjectItem(object,"Germicidal_lamp")){					//杀菌灯总开关
 						struct Aliot_data tmp_data;
 						tmp_data = aliot_data;
@@ -396,7 +404,14 @@ if(cJSON_HasObjectItem(object,"Temp6")){					//Temp6总开关
 					}
 					if(cJSON_HasObjectItem(object,"TargetPH")){							//目标PH值
 						aliot_data.TargetPH = cJSON_GetObjectItem(object, "TargetPH")->valuedouble;
-						rt_kprintf("TargetPH = %f\r\n",aliot_data.TargetPH);
+						/* ⚠ rt_kprintf **不支持 %f**(RT-Thread 的 rt_vsnprintf 只有整数分支,
+						 *   遇到 'f' 走 default: 原样打印 "%f" 且不消费参数).
+						 *   浮点先用 snprintf 转成字符串再打. */
+						{
+							char ph_text[24];
+							snprintf(ph_text, sizeof(ph_text), "TargetPH = %.2f", aliot_data.TargetPH);
+							rt_kprintf("%s\r\n", ph_text);
+						}
 						memset(reply_data,0,sizeof(reply_data));
 						snprintf(reply_data,sizeof(reply_data),"{\"TargetPH\":%f}",aliot_data.TargetPH);
 						Aliyun_Property_Reported(reply_data);		

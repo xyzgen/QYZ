@@ -10,47 +10,61 @@
 #include "input_output.h"
 #include "board_init.h"
 #include "WaterTiming.h"
+#include "work_stage.h"
 
-/* ========================================================================== */
-/*                    自动反冲洗默认参数                                        */
-/* ========================================================================== */
-#define AUTO_RINSE_INTERVAL_DEFAULT   300   /* 默认反冲洗间隔时间（秒） */
-#define AUTO_RINSE_DURATION_DEFAULT   30    /* 默认反冲洗运行时长（秒） */
+/* ==========================================================================
+ * 时序参数: 全部改为**运行时可配**(2026-11), 默认值 = 原来这里写死的值
+ *
+ * 以前改一个数字就要重烧一片; 现在它们来自 dev_cfg(设备配置),
+ * 云端/蓝牙下发即生效, 断电保持。配置项名见 docs/device_config.md, 例:
+ *   {"DeviceConfig":{"times":{"backwash_interval_sec":150,"rinse_pump_sec":60}}}
+ *
+ * ★ 这里的宏只是"给老代码起的别名", 不改变任何调用点的写法,
+ *   所以接入配置这件事本身不会顺手改掉时序逻辑 —— 改动面越小越安全。
+ * ========================================================================== */
+#define RC()                                  (dev_cfg())
 
-/* ========================================================================== */
-/*                    自动补水防抖参数（分支A及魔方使用）                         */
-/* ========================================================================== */
-#define CGQ1_LOW_CONFIRM_SEC          15    /* 缺水（CGQ1=1）持续时间（秒）= 启动防抖 */
-#define CGQ1_HIGH_CONFIRM_SEC         30    /* 有水（CGQ1=0）持续时间（秒）= 停止防抖 */
-#define CUBE_REFILL_MAX_RUN_SEC       (30U * 60U) /* 魔方单次补水最长时间 (30分钟,2026-09-29 调整) */
-#define CUBE_AUTO_RINSE_MAX_RUN_SEC   (10U * 60U) /* 魔方自动冲洗最大总时长 */
-#define CUBE_MANUAL_RINSE_MAX_RUN_SEC (10U * 60U) /* 魔方手动冲洗最大总时长 */
+#define AUTO_RINSE_INTERVAL_DEFAULT           (RC()->auto_rinse_interval_sec)   /* 默认自动冲洗间隔(秒) */
+#define AUTO_RINSE_DURATION_DEFAULT           (RC()->rinse_pump_sec)            /* 默认单次冲洗时长(秒) */
 
-/* ========================================================================== */
-/*                    自动反冲洗参数（仅分支A使用）                              */
-/* ========================================================================== */
-#define AUTO_BACKWASH_SEWAGE_WAIT     5     /* 排污泵启动等待（秒） */
-#define AUTO_BACKWASH_PUMP_RUN        30    /* 反冲洗泵运行时间（秒） */
-#define AUTO_BACKWASH_CLOSE_WAIT      5     /* 关闭阀门等待（秒） */
-#define AUTO_BACKWASH_RESTART_WAIT    5     /* 重启循环泵等待（秒） */
-#define AUTO_BACKWASH_SEWAGE_CLOSE_WAIT 15  /* 关排污泵等待（秒） */
-#define AUTO_Filter_Valve_CLOSE_WAIT 5    /* 关强排阀等待（秒） */
+/* ==========================================================================
+ *                    自动补水防抖参数(分支A及魔方使用)
+ * ========================================================================== */
+#define CGQ1_LOW_CONFIRM_SEC                  (RC()->refill_low_confirm_sec)    /* 缺水持续时间 = 启动防抖 */
+#define CGQ1_HIGH_CONFIRM_SEC                 (RC()->refill_high_confirm_sec)   /* 有水持续时间 = 停止防抖 */
+/* 2026-11-06: 补水最大运行时长 —— CGQ1 卡死/断线/浮子卡住时, 补水阀原本会
+ * 一直开着(只有 CGQ1 恢复才关), 存在溢水风险。到点强制关阀并上报。 */
+#define REFILL_MAX_RUN_SEC                    (RC()->refill_max_run_sec)
+
+#define CUBE_REFILL_MAX_RUN_SEC               (RC()->refill_max_run_sec)        /* 魔方单次补水最长时间 */
+#define CUBE_AUTO_RINSE_MAX_RUN_SEC           (RC()->auto_rinse_max_sec)        /* 魔方自动冲洗最大总时长 */
+#define CUBE_MANUAL_RINSE_MAX_RUN_SEC         (RC()->manual_rinse_max_sec)      /* 魔方手动冲洗最大总时长 */
+
+/* ==========================================================================
+ *                    自动反冲洗参数（仅分支A使用）
+ * ========================================================================== */
+#define AUTO_BACKWASH_SEWAGE_WAIT             (RC()->backwash_sewage_wait_sec)   /* 排污泵启动等待（秒） */
+#define AUTO_BACKWASH_PUMP_RUN                (RC()->rinse_pump_sec)            /* 反冲洗泵运行时间（秒） */
+#define AUTO_BACKWASH_CLOSE_WAIT              (RC()->backwash_valve_close_wait_sec)
+#define AUTO_BACKWASH_RESTART_WAIT            (RC()->backwash_valve_close_wait_sec)
+#define AUTO_BACKWASH_SEWAGE_CLOSE_WAIT       (RC()->backwash_valve_close_wait_sec)
+#define AUTO_Filter_Valve_CLOSE_WAIT          (RC()->backwash_valve_close_wait_sec)
 
 /**
- * @brief 根据One_Rinse_Time计算排污泵到冲洗泵的间隔时间
- * @param one_rinse_time One_Rinse_Time值
- * @return 间隔时间（秒）
+ * @brief 排污泵 -> 冲洗泵 的间隔(秒)
+ * @note  以前这里按 One_Rinse_Time 映射(40/60/100 -> 40/80/120), 后来统一成 120.
+ *        现在直接读配置 times.backwash_interval_sec(默认 120), 云端下发
+ *        One_Rinse_Time 只决定"冲洗泵跑多久", 不再兼职决定间隔 —— 两件事分开配,
+ *        现场调一个不会把另一个带偏。
  */
 static uint32_t get_backwash_interval(uint32_t one_rinse_time) {
-//    if (one_rinse_time == 40) return 40;
-//    if (one_rinse_time == 60) return 80;
-//    if (one_rinse_time == 100) return 120;
-    return 120;  /* 默认125秒 */
+    (void)one_rinse_time;
+    return (uint32_t)RC()->backwash_interval_sec;
 }
 
 /**
  * @brief 获取反冲洗运行时长（统一处理 One_Rinse_Time / Rinse_Time / 默认值）
- * @note  优先级：One_Rinse_Time (10~3600) > Rinse_Time (10~3600) > AUTO_RINSE_DURATION_DEFAULT
+ * @note  优先级：One_Rinse_Time (10~3600) > Rinse_Time (10~3600) > 配置默认值
  *        该函数集中处理范围校验，避免在状态机各处重复三目表达式
  * @return 反冲洗时长（秒）
  */
@@ -68,7 +82,8 @@ static uint32_t get_rinse_timeout(void)
     return AUTO_RINSE_DURATION_DEFAULT;
 }
 
-#define Filter_Sensor		CGQ2			//过滤仓水位
+/* 过滤仓水位 = "按角色取传感器"(默认 CGQ2, 通道/取反可配) */
+#define Filter_Sensor		io_cgq_read_role(DEV_CGQ_ROLE_FILTER)
 // 泵仓水位（用户新装在循环水泵处）：
 //   CGQ1 = 水位传感器（CGQ1==1 缺水，CGQ1==0 有水）
 // 注意：本工程 input_output.h 中 CGQ1~CGQ4 全部 CGQn_INV=1（active-low 取反），
@@ -144,7 +159,16 @@ static void auto_refill_process()
 	uint32_t high_elapsed;
 	uint32_t low_elapsed = 0U;
 
-	if(CGQ1 == 1){
+	/* ★ 2026-11: 自动补水由配置开关 + 传感器映射决定.
+	 *   - 功能位 feat.auto_refill = 0  -> 整套自动补水不跑(专属定制里关掉它)
+	 *   - 泵仓水位没接(cgq_map[pump_bay] = 0) -> 没有判据, 绝不能瞎补
+	 *     (否则"没接 = 一直缺水"会把补水阀开到溢水) */
+	if ((dev_cfg_feat(DEV_FEAT_AUTO_REFILL) == 0U)
+		|| (io_cgq_role_valid(DEV_CGQ_ROLE_PUMP_BAY) == 0U)) {
+		return;
+	}
+
+	if(SENSOR_PUMP_BAY == 1){
 		if(refill_low_timing == 0U){
 			cgq1_low_start_tick = now_tick;
 			refill_low_timing = 1U;
@@ -159,7 +183,26 @@ static void auto_refill_process()
 	}
 
 	if(refill_state != 0U){
-		if(CGQ1 == 0 && refill_high_timing != 0U &&
+		/* ★ 2026-11-06: 最大补水时长保护。
+		 *   以前只有"CGQ1 变有水并持续 30 s"这一个出口; CGQ1 卡在缺水时
+		 *   补水阀会永远开着 -> 溢水。到点强制关阀、清锁并上报。 */
+		if((now_tick - refill_start_tick) >=
+		   ((uint32_t)REFILL_MAX_RUN_SEC * RT_TICK_PER_SECOND)){
+			Water_replenish_Valve_OFF;
+			refill_state = 0U;
+			refill_start_tick = 0U;
+			refill_low_timing = 0U;
+			refill_high_timing = 0U;
+			if(refill_lock_held != 0U){
+				refill_lock_held = 0U;
+				g_action_lock = 0U;
+			}
+			Aliyun_Property_Reported("{\"WaterRefill\":0}");
+			rt_kprintf("[Refill] TIMEOUT %us, valve closed (check CGQ1)\r\n",
+				(unsigned)REFILL_MAX_RUN_SEC);
+			return;
+		}
+		if(SENSOR_PUMP_BAY == 0 && refill_high_timing != 0U &&
 		   (now_tick - cgq1_high_start_tick) >=
 			(CGQ1_HIGH_CONFIRM_SEC * RT_TICK_PER_SECOND)){
 			high_elapsed = now_tick - cgq1_high_start_tick;
@@ -177,11 +220,11 @@ static void auto_refill_process()
 		return;
 	}
 
-	if(CGQ1 == 1 && refill_low_timing != 0U){
+	if(SENSOR_PUMP_BAY == 1 && refill_low_timing != 0U){
 		low_elapsed = now_tick - cgq1_low_start_tick;
 	}
 
-	if(CGQ1 == 1 && refill_low_timing != 0U &&
+	if(SENSOR_PUMP_BAY == 1 && refill_low_timing != 0U &&
 	   (now_tick - cgq1_low_start_tick) >=
 		(CGQ1_LOW_CONFIRM_SEC * RT_TICK_PER_SECOND)){
 		refill_state = 1U;
@@ -200,12 +243,12 @@ static uint32_t auto_backwash_timeout = 0;
 static uint32_t filter_sensor_low_tick = 0;  /* 记录Filter_Sensor=0的起始时间 */
 
 /* 自动反冲洗每日次数上限：防 CGQ2 永远 0 时死循环冲 */
-#define AUTO_BACKWASH_DAILY_MAX    2
+#define AUTO_BACKWASH_DAILY_MAX     (RC()->auto_backwash_daily_max)
 static uint16_t auto_backwash_daily_count = 0;  /* 今日已触发的自动反冲洗次数 */
 static uint32_t auto_backwash_day_tick = 0;     /* 上次"新一天"重置的时刻(秒) */
 
 /* 两次自动反冲洗之间的最小间隔(秒) */
-#define AUTO_BACKWASH_MIN_INTERVAL  (6 * 3600)  /* 6 小时 */
+#define AUTO_BACKWASH_MIN_INTERVAL  (RC()->auto_backwash_min_interval_sec)
 static uint32_t auto_backwash_last_done_tick = 0;  /* 上次自动反冲洗完成的时刻(秒) */
 
 /*
@@ -227,8 +270,10 @@ static uint32_t g_auto_backwash_rinse = 0;
 static uint32_t g_backwash_tail = 0;
 static uint32_t g_auto_backwash_tail = 0;
 
-/* 一次性冲洗(Once_Rinse)状态变量：只开冲洗泵 DC1，不开排污、不关循环泵，不持锁 */
+/* 一次性冲洗(Once_Rinse)状态变量：只开冲洗泵 DC1，不开排污、关循环泵。
+ * 2026-11-06: 会持 g_action_lock(与换水/反冲洗互斥), 并且只释放自己设的锁。 */
 static uint8_t  once_rinse_active = 0;
+static uint8_t  once_rinse_holds_lock = 0;   /* 2026-11-06: 锁是不是自己设的 */
 static uint32_t once_rinse_timeout = 0;
 static uint32_t once_rinse_target = 0;
 
@@ -236,6 +281,13 @@ static uint32_t once_rinse_target = 0;
 static uint32_t once_rinse_last_done_tick = 0;
 
 void RinsePump_entry(void *parameter){
+/* ★ 2026-11-06: Once_Rinse 是持久化字段, 掉电前若停在 1, 开机 10 秒后会自动
+ *   跑一次冲洗(意外动作)。线程启动时先把它清掉, 只接受本次开机后的命令。 */
+	if(aliot_data.Once_Rinse != 0U)
+	{
+		aliot_data.Once_Rinse = 0U;
+		rt_kprintf("[RinsePump] stale Once_Rinse cleared at boot\r\n");
+	}
 uint8_t RinsePump_state = 0;  /* 线程函数不返回，局部状态在循环间持续保留 */
 uint32_t timeout = 0;
 uint8_t start_flag = 0;
@@ -261,13 +313,15 @@ uint8_t start_flag = 0;
 		/* 硬件：主循环泵、回水电子球阀、高压反冲泵、杀菌灯、堵塞水位传感器(Filter_Sensor)、反冲洗电子球阀、排污泵、过滤仓高水位传感器 */
 		/* 当过滤仓传感器触发持续>30分钟，且workmode==0时执行自动反冲洗 */
 		/* 新增 g_action_lock == 0 检查：手动换水/反冲洗在跑时不能触发自动反冲洗（避免硬件冲突） */
-		if(Filter_Sensor == 0 && aliot_data.WorkMode == 0  && auto_backwash_active == 0 && aliot_data.Rinse.RinsePump == 0 && start_flag == 0 && g_action_lock == 0){
+		if(Filter_Sensor == 0 && aliot_data.WorkMode == 0  && auto_backwash_active == 0 && aliot_data.Rinse.RinsePump == 0 && start_flag == 0 && g_action_lock == 0
+			&& dev_cfg_feat(DEV_FEAT_AUTO_BACKWASH) != 0U
+			&& io_cgq_role_valid(DEV_CGQ_ROLE_FILTER) != 0U){
 			uint32_t current_tick = rt_tick_get() / RT_TICK_PER_SECOND;
 			if(filter_sensor_low_tick == 0){
 				filter_sensor_low_tick = current_tick;  /* 记录开始时间 */
 			}else{
 				uint32_t elapsed = current_tick - filter_sensor_low_tick;
-				if(elapsed >= 30){  /* 30秒（已对齐手动反冲洗观察周期） */
+				if(elapsed >= RC()->auto_backwash_trigger_sec){  /* 堵塞水位持续多久触发(可配, 默认30秒) */
 					/* 每日次数上限检查：跨天自动重置 */
 					uint32_t now = rt_tick_get() / RT_TICK_PER_SECOND;
 					if(auto_backwash_day_tick == 0 || (now - auto_backwash_day_tick) >= 86400){
@@ -344,8 +398,8 @@ uint8_t start_flag = 0;
 				}break;
 				case 3:{		//5s后再开排污泵，再跑 One_Rinse_Time，关冲洗泵（与手动 case 3 对齐）
 					auto_backwash_timeout++;
-					if(auto_backwash_timeout == 5){
-						Sewage_pump_ON;				//5s后再开排污泵
+					if(auto_backwash_timeout == RC()->backwash_sewage_reon_sec){
+						Sewage_pump_ON;				//再开排污泵
 					}
 					if(auto_backwash_timeout >= g_auto_backwash_rinse){
 						auto_backwash_timeout = 0;
@@ -366,7 +420,7 @@ uint8_t start_flag = 0;
 				}break;
 				case 5:{		//5秒后关强排阀，清锁，完成（与手动 case 5 对齐，不上报）
 					auto_backwash_timeout++;
-					if(auto_backwash_timeout >= 5){
+					if(auto_backwash_timeout >= AUTO_BACKWASH_CLOSE_WAIT){
 						Filter_Valve_OFF;			//关强排阀
 						g_action_lock = 0;			// 清锁
 						auto_backwash_active = 0;
@@ -387,13 +441,15 @@ uint8_t start_flag = 0;
 		/* ----- 一次性冲洗(Once_Rinse)逻辑 -----
 		 * 极简反冲洗:只开 DC1,关循环泵(用户要求"不开循环泵")
 		 * 持锁:让 PUMP_APP 不动循环泵,保持关
-		 * 跑期间不检查其他动作锁/DC1:其他动作随便跑,Once_Rinse 只管自己的 DC1
+		 * ★ 2026-11-06: 启动前必须 g_action_lock == 0(与换水/反冲洗/排污互斥排队);
+		 *   结束时只在"锁是自己设的"时才清, 不能替别的动作放锁。
 		 * 10 秒冷却:防 App 持续发 1 死循环(否则设备关 DC1 几毫秒后又被 App 重新触发)
 		 * App 发 0 可立即取消 */
 		{
 			uint32_t now = rt_tick_get() / RT_TICK_PER_SECOND;
 			if(once_rinse_active == 0 && aliot_data.Once_Rinse == 1
-				&& (now - once_rinse_last_done_tick) >= 10){
+				&& (now - once_rinse_last_done_tick) >= RC()->once_rinse_cooldown_sec
+				&& g_action_lock == 0U){
 				uint8_t rinse_percent;
 				once_rinse_active = 1;
 				once_rinse_timeout = 0;
@@ -401,6 +457,7 @@ uint8_t start_flag = 0;
 					&rinse_percent);
 				CLOSE_Circulating_pump;			/* 极简反冲洗:关循环泵(用户要求) */
 				g_action_lock = 1;					/* 持锁:让 PUMP_APP 不动循环泵,保持关 */
+				once_rinse_holds_lock = 1U;			/* 记下: 这把锁是自己设的 */
 				Wash_pump_UP;
 				rt_kprintf("Once_Rinse started, will run %us (%u%%)\r\n",
 					(unsigned)once_rinse_target, (unsigned)rinse_percent);
@@ -408,7 +465,10 @@ uint8_t start_flag = 0;
 				/* 跑期间 App 主动发 0 取消(允许云端立即中断) */
 				if(aliot_data.Once_Rinse == 0){
 					Wash_pump_Down;
-					g_action_lock = 0;				/* 清锁:让 PUMP_APP 恢复控制循环泵 */
+					if(once_rinse_holds_lock != 0U){	/* 只清自己的锁 */
+						g_action_lock = 0U;
+						once_rinse_holds_lock = 0U;
+					}
 					once_rinse_active = 0;
 					once_rinse_timeout = 0;
 					once_rinse_target = 0;
@@ -418,14 +478,17 @@ uint8_t start_flag = 0;
 					once_rinse_timeout++;
 					if(once_rinse_timeout >= once_rinse_target){
 						Wash_pump_Down;
-						g_action_lock = 0;			/* 清锁:让 PUMP_APP 恢复控制循环泵 */
+						if(once_rinse_holds_lock != 0U){	/* 只清自己的锁 */
+							g_action_lock = 0U;
+							once_rinse_holds_lock = 0U;
+						}
 						once_rinse_active = 0;
 						once_rinse_timeout = 0;
 						once_rinse_target = 0;
 						aliot_data.Once_Rinse = 0;		/* 清标志 */
 						Aliyun_Property_Reported("{\"Once_Rinse\":0}");
 						once_rinse_last_done_tick = now;		/* 记录完成时间,启动 10 秒冷却 */
-						rt_kprintf("Once_Rinse completed (cooldown 10s)\r\n");
+						rt_kprintf("Once_Rinse completed (cooldown %us)\r\n", (unsigned)RC()->once_rinse_cooldown_sec);
 					}
 				}
 			}
@@ -469,7 +532,7 @@ uint8_t start_flag = 0;
 				case 1:{						//5秒后开排污泵
 					rt_kprintf("RinsePump_state = %d\r\n",RinsePump_state);
 					timeout++;
-					if(timeout == 5){
+					if(timeout >= AUTO_BACKWASH_SEWAGE_WAIT){
 						Sewage_pump_ON;					//打开排污泵(DC3)
 						RinsePump_state = 2;
 						timeout = 0;
@@ -488,7 +551,7 @@ uint8_t start_flag = 0;
 			case 3:{						//等待反冲洗时间到（由 One_Rinse_Time 决定），关冲洗泵，排污泵继续开
 					rt_kprintf("RinsePump_state = %d\r\n",RinsePump_state);
 					timeout++;
-					if(timeout == 5)
+					if(timeout >= RC()->backwash_sewage_reon_sec)
 					{
 						Sewage_pump_ON;
 					}
@@ -514,7 +577,7 @@ uint8_t start_flag = 0;
 				case 5:{						//5秒后关强排阀，动作完成
 					rt_kprintf("RinsePump_state = %d\r\n",RinsePump_state);
 					timeout++;
-					if(timeout >= 5){
+					if(timeout >= AUTO_BACKWASH_CLOSE_WAIT){
 						Filter_Valve_OFF;			//关强排阀
 						aliot_data.Rinse.RinsePump = 0;
 						g_action_lock = 0;		// 清锁（手动反冲洗完成）
@@ -578,7 +641,8 @@ uint8_t start_flag = 0;
 		/* 魔方复用公共补水状态机，并开启动作互锁、超时及故障重试锁定。 */
 		auto_refill_process();
 #endif
-		if (auto_rinse_active == 0 && aliot_data.Rinse.RinsePump == 0) {
+		if (dev_cfg_feat(DEV_FEAT_PERIODIC_RINSE) != 0U
+			&& auto_rinse_active == 0 && aliot_data.Rinse.RinsePump == 0) {
 
 			// 空闲状态：计时等待触发
 			uint32_t interval_time = (aliot_data.Rinse.interval_Time > 0)
@@ -675,7 +739,7 @@ uint8_t start_flag = 0;
 				}break;
 				case 2:{						//5s后恢复循环泵
 					timeout++;
-					if(timeout >= 5){
+					if(timeout >= AUTO_BACKWASH_RESTART_WAIT){
 						timeout = 0;
 						// 恢复循环泵到之前状态
 						if (saved_cir_pump_enabled == 1) {
@@ -711,6 +775,12 @@ uint8_t start_flag = 0;
 		}
 #endif
 		
+		/* 阶段上报(纯上报): 手动/自动两条状态机各报各的, 只有真正在跑的那条会生效 */
+		work_stage_update(WORK_TASK_RINSE_MANUAL,
+			(start_flag != 0U) ? (uint8_t)(RinsePump_state + 1U) : 0U);
+		work_stage_update(WORK_TASK_RINSE_AUTO,
+			(auto_backwash_active != 0U) ? (uint8_t)(auto_backwash_state + 1U) : 0U);
+
 		rt_thread_mdelay(1000);
 	}
 }

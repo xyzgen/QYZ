@@ -58,8 +58,6 @@ char rt_hw_console_getchar(void)
 #endif
 void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
 {
-	void *Sensor_p;
-	uint32_t Sensor_data[2];
 	
 	if(huart->Instance == UART7)
 	{
@@ -67,37 +65,20 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
 		return;
 	}
 
-	/* Sensor (UART5) */
-	if(huart->Instance == Sensor_uart->Instance)
-	{
-		
-		Sensor_p = rt_malloc(Size+1);					//申请内存
-		if(Sensor_p == NULL) {
-			HAL_UARTEx_ReceiveToIdle_IT(Sensor_uart, Sensor_buff, sizeof(Sensor_buff));
-			return;
-		}
-		Sensor_buff[Size] = '\0';
-		memcpy(Sensor_p, Sensor_buff, Size);
-		Sensor_data[0] = (uint32_t)Sensor_p;
-		Sensor_data[1] = Size;
-		rt_mq_send(SENSOR_DATA_MQ, Sensor_data, 8);	
-		HAL_UARTEx_ReceiveToIdle_IT(Sensor_uart, Sensor_buff, sizeof(Sensor_buff));		//重新接收
-	}
 }
 /* UART 错误处理回调 - 确保通信恢复 */
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
 	if(huart->Instance == UART7)
 	{
+		/* ★ 以前这里是**完全静默**的: UART7 出错(帧错误/溢出/噪声)时,
+		 *   现场看不到任何提示, 只会表现为"链路一直没反应".
+		 * ★★ 2026-10-30: 这里原来直接 rt_kprintf, 但本回调跑在 **UART7 中断上下文**,
+		 *   控制台走 ITM_SendChar(自旋等调试器取字符) —— 在中断里打印,
+		 *   调试器一掉线就整机卡死. 现在只让链路层记下错误码, 由链路线程打印. */
 		esp32_s3_link_uart_error();
 		return;
 	}
 
-	/* Sensor (UART5) */
-	if(huart->Instance == Sensor_uart->Instance)
-	{
-		HAL_UART_AbortReceive(huart);
-		HAL_UARTEx_ReceiveToIdle_IT(Sensor_uart, Sensor_buff, sizeof(Sensor_buff));
-	}
 }
 

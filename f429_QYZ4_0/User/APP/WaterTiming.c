@@ -3,9 +3,16 @@
 #include "aiot_mqtt_data.h"
 #include "rtthread.h"
 
-#define TIMING_PERCENT_MIN             90U
-#define TIMING_PERCENT_MAX             110U
-#define FINAL_RINSE_BASE_SEC           30U
+/* ★ 2026-11: 这几个数字原来写死在这里, 现在来自设备配置(默认值不变) */
+#define TIMING_PERCENT_MIN             (dev_cfg()->timing_percent_min)
+#define TIMING_PERCENT_MAX             (dev_cfg()->timing_percent_max)
+#define TIMING_JITTER_PCT              (dev_cfg()->timing_jitter_pct)
+#define FINAL_RINSE_BASE_SEC           (dev_cfg()->change_final_rinse_sec)
+#define CHANGE_STAGE1_BASE_SEC         (dev_cfg()->change_stage1_sec)
+#define CHANGE_SECOND_DIV              (dev_cfg()->change_second_div)
+#define CHANGE_FLOW_NUM                (dev_cfg()->change_flow_num)
+#define CHANGE_FLOW_DEN                (dev_cfg()->change_flow_den)
+#define CHANGE_SHORT_THRESHOLD_SEC     (dev_cfg()->change_short_threshold_sec)
 
 /*
  * 本模块只负责“动作开始时生成时间计划”，不直接控制泵和阀门。
@@ -102,7 +109,12 @@ static uint8_t get_timing_percent(uint8_t quality_score, uint8_t stage_id)
     /* 水质分数 0~100 线性映射成 90%~110%，再加入本阶段独立的 ±2% 扰动。 */
     percent = (int32_t)TIMING_PERCENT_MIN +
               ((int32_t)quality_score * 20 + 50) / 100;
-    jitter = (int32_t)(timing_random(stage_id) % 5U) - 2;
+    {
+        int32_t span = (int32_t)TIMING_JITTER_PCT * 2 + 1;
+
+        /* 扰动幅度可配: 0 = 完全不扰动(调试/对时用) */
+        jitter = (int32_t)(timing_random(stage_id) % (uint32_t)span) - (int32_t)TIMING_JITTER_PCT;
+    }
     percent += jitter;
 
     if (percent < (int32_t)TIMING_PERCENT_MIN) {
@@ -169,13 +181,13 @@ void WaterTiming_BuildChangePlan(uint32_t received_full_time,
      * 因此实际时间 = 云端旧时间 * (60/11) / 2.4 = 旧时间 * 25/11。
      * 使用整数四舍五入，避免 MCU 浮点误差。
      */
-    corrected = ((uint64_t)received_full_time * 25U + 5U) / 11U;
+    corrected = ((uint64_t)received_full_time * (uint64_t)CHANGE_FLOW_NUM + (uint64_t)(CHANGE_FLOW_DEN / 2U)) / (uint64_t)CHANGE_FLOW_DEN;
     full_time = corrected > 0xFFFFFFFFULL ? 0xFFFFFFFFU : (uint32_t)corrected;
 
     quality = get_water_quality_score();
     plan->quality_percent = (uint8_t)(TIMING_PERCENT_MIN +
                                      ((uint32_t)quality * 20U + 50U) / 100U);
-    plan->short_mode = (received_full_time > 0U && received_full_time < 120U) ? 1U : 0U;
+    plan->short_mode = (received_full_time > 0U && received_full_time < CHANGE_SHORT_THRESHOLD_SEC) ? 1U : 0U;
 
     if (plan->short_mode != 0U) {
         uint8_t percent = get_timing_percent(quality, 0U);
@@ -195,8 +207,8 @@ void WaterTiming_BuildChangePlan(uint32_t received_full_time,
      *   第三段：使用剩余时间，结束时停止排水。
      * 每一段分别计算 90%~110%，随后重新相加为状态机使用的累计切换时刻。
      */
-    first_base = 120U;
-    second_base = full_time / 10U;
+    first_base = CHANGE_STAGE1_BASE_SEC;
+    second_base = full_time / CHANGE_SECOND_DIV;
     if (full_time > first_base + second_base) {
         third_base = full_time - first_base - second_base;
     } else {

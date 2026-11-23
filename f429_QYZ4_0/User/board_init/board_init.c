@@ -104,7 +104,16 @@ int board_init(void){
 	MX_IWDG_Init();
 	/* 先注册蓝牙业务回调, 再启动链路, 避免首帧早于回调注册 */
 	ble_service_init();
-	esp32_s3_link_start();
+	/* ★ 链路**不在 board 级启动**(2026-10-30 实机故障):
+	 *   RT-Thread 的 rtthread_startup() 顺序是
+	 *       rt_hw_board_init()          <- board 级 init 在这里跑(就是现在这一行)
+	 *       rt_system_scheduler_init()  <- rt_thread_priority_table[] 到这里才 rt_list_init
+	 *   在 board 级调 rt_thread_startup() -> rt_schedule_insert_thread() ->
+	 *   rt_list_insert_before(&rt_thread_priority_table[16], ...) -> **那时的链表还没初始化**
+	 *   -> 紧接着 rt_system_scheduler_init() 的 rt_list_init() 把链表重置, 线程被彻底抹掉
+	 *   -> **线程永远不会被调度**(实机证据: st=5(就绪) 但 link=0(线程没跑),
+	 *      UART 收到字节 rx_bytes 在涨, 但一帧都解不出来 rx=0).
+	 *   链路线程改到 APP 级启动(见 net_work.c 的 net_work_init), 和 NET_WORK 同级. */
 	
 //	PVD_Init();
 	
@@ -120,6 +129,11 @@ int main(void)
 	rt_thread_delay(200);
 	read_connect_data(&user_data);			//从flash获取连接网络数据
 	read_aiot_data(&aliot_data);			//从flash获取阿里云属性数据
+	/* ★ 设备配置(时序/DC 映射/传感器取反/机型)从同一条策略记录里解出来.
+	 *   必须在 read_aiot_data 之后: 它读的是 aliot_data.dev_cfg_blob。
+	 *   在它之前, dev_cfg() 返回的是**出厂默认值**(= 旧固件写死的那份), 所以
+	 *   即使业务线程起得比 main 早, 也不会拿到全 0 的时间参数。 */
+	dev_cfg_load_from_aliot();
 	
 	/* 每次重启都强制设置WorkMode为3（辅助协同模式） */
 	aliot_data.WorkMode = 3;
@@ -131,25 +145,17 @@ int main(void)
 	rt_kprintf("WIFI_PASSWORD : %s\r\n",user_data.WIFI_PASSWORD);
 	rt_kprintf("EXAMPLE_PRODUCT_KEY : %s\r\n",user_data.EXAMPLE_PRODUCT_KEY);
 	rt_kprintf("EXAMPLE_DEVICE_NAME : %s\r\n",user_data.EXAMPLE_DEVICE_NAME);
-	rt_kprintf("Hardware_Mode : %x\r\n",Hardware_Mode);
+	/* ★ 2026-11-23: 机型配置(KEY1~KEY4 选型号)已**废弃并删除** —— 那是旧功能。
+	 *   这四个键现在只做一件事: **产线 DC 零点标定**的触发。
+	 *   任意一个键短接到 3V3(H1 奇数脚)即进入标定模式(见 dc_current.c)。 */
+	Hardware_Mode = 0U;
 	Hardware_Mode |= HAL_GPIO_ReadPin(KEY1_GPIO_Port,KEY1_Pin);
 	Hardware_Mode |= HAL_GPIO_ReadPin(KEY2_GPIO_Port,KEY2_Pin) << 1;
 	Hardware_Mode |= HAL_GPIO_ReadPin(KEY3_GPIO_Port,KEY3_Pin) << 2;
 	Hardware_Mode |= HAL_GPIO_ReadPin(KEY4_GPIO_Port,KEY4_Pin) << 3;
-	rt_kprintf("Hardware_Mode : %x\r\n",Hardware_Mode);
-	switch(Hardware_Mode){
-		case 0x00:{
-			rt_kprintf("标准低滤\r\n");		//标准缸底滤
-		}break;
-		case 0x01:{
-			rt_kprintf("滴流低滤\r\n");		//葵英缸底滤
-		}break;
-		case 0x02:{
-			rt_kprintf("珠海项目底滤\r\n");
-		}break;
-		case 0x03:{}break;
-	}
-	while(1){
+	rt_kprintf("CAL trigger keys : 0x%x (0=normal, non-0=DC calibration)\r\n",
+	           Hardware_Mode);
+		while(1){
 		
 		HAL_IWDG_Refresh(&hiwdg);			//喂狗
 HAL_GPIO_TogglePin(LED1_GPIO_Port,LED1_Pin);		//板载系统灯

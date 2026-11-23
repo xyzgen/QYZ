@@ -10,8 +10,12 @@
 #include "OTA.h"
 
 rt_mq_t WL_SENSOR_DATA_MQ;
-uint32_t CGQ1_duration = 0, CGQ2_duration = 0, CGQ3_duration = 0;      // Á¬ÐøÈ±Ë®Ê±³¤£¨Ãë£©
-static rt_mutex_t data_mutex = RT_NULL; // »¥³âËø
+uint32_t CGQ1_duration = 0, CGQ2_duration = 0, CGQ3_duration = 0;      // ï¿½ï¿½ï¿½ï¿½È±Ë®Ê±ï¿½ï¿½ï¿½ï¿½ï¿½ë£©
+static rt_mutex_t data_mutex = RT_NULL; // ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½
+
+/* ä¸ŠæŠ¥å‘¨æœŸ(ç§’). â˜… 2026-10-31 ç”¨æˆ·åé¦ˆ"ä¸ŠæŠ¥å¤ªé¢‘ç¹" -> 30 s -> **120 s**.
+ *   æ°´ä½/ç¼ºæ°´æ³¥æ²™æ˜¯"æŒç»­æ—¶é•¿"è®¡æ•°, 1 åˆ†é’Ÿçº§çš„åˆ·æ–°å®Œå…¨å¤Ÿç”¨ã€‚ */
+#define WATERLEVEL_REPORT_SEC (dev_cfg()->waterlevel_report_sec)
 
 void water_lacks(int wl_sensor)
 {
@@ -22,22 +26,22 @@ void water_lacks(int wl_sensor)
 void Waterlevel_entry(void *parameter) {
     uint32_t last_report_time = 0;
     int CGQ1_stable_state = 0,CGQ2_stable_state = 0,CGQ3_stable_state = 0;
-    rt_thread_mdelay(200); // ³õÊ¼»¯ÑÓ³Ù
+    rt_thread_mdelay(200); // ï¿½ï¿½Ê¼ï¿½ï¿½ï¿½Ó³ï¿½
 		char send_data[100];
-    // ³õÊ¼»¯»¥³âËø
+    // ï¿½ï¿½Ê¼ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½
     if (data_mutex == RT_NULL) {
         data_mutex = rt_mutex_create("water_mutex", RT_IPC_FLAG_FIFO);
     }
 
     while (1) {
 
-        // ´¦ÀíÈ±Ë®×´Ì¬
-        if (CGQ1 == 1) { // È±Ë®
+        // ï¿½ï¿½ï¿½ï¿½È±Ë®×´Ì¬
+        if (SENSOR_PUMP_BAY == 1) { // È±Ë®
             rt_mutex_take(data_mutex, RT_WAITING_FOREVER);
              CGQ1_duration++;
             rt_mutex_release(data_mutex);
-						//rt_kprintf("[Waterlevel] ÒÑ¾­È±Ë®: %uÃë\r\n", lack_duration);
-        } else { // »Ö¸´¹©Ë®
+						//rt_kprintf("[Waterlevel] ï¿½Ñ¾ï¿½È±Ë®: %uï¿½ï¿½\r\n", lack_duration);
+        } else { // ï¿½Ö¸ï¿½ï¿½ï¿½Ë®
             if (CGQ1_duration > 0) {
                 rt_mutex_take(data_mutex, RT_WAITING_FOREVER);
                 CGQ1_duration = 0;
@@ -45,13 +49,13 @@ void Waterlevel_entry(void *parameter) {
 
             }
         }
-        // ´¦ÀíÈ±Ë®×´Ì¬
-        if (CGQ2 == 1) { // È±Ë®
+        // ï¿½ï¿½ï¿½ï¿½È±Ë®×´Ì¬
+        if (SENSOR_FILTER == 1) { // È±Ë®
             rt_mutex_take(data_mutex, RT_WAITING_FOREVER);
             CGQ2_duration++;
             rt_mutex_release(data_mutex);
-						//rt_kprintf("[Waterlevel] ÒÑ¾­È±Ë®: %uÃë\r\n", lack_duration);
-        } else { // »Ö¸´¹©Ë®
+						//rt_kprintf("[Waterlevel] ï¿½Ñ¾ï¿½È±Ë®: %uï¿½ï¿½\r\n", lack_duration);
+        } else { // ï¿½Ö¸ï¿½ï¿½ï¿½Ë®
             if (CGQ2_duration > 0) {
                 rt_mutex_take(data_mutex, RT_WAITING_FOREVER);
                 CGQ2_duration = 0;
@@ -59,13 +63,13 @@ void Waterlevel_entry(void *parameter) {
 
             }
         }		
-        // ´¦ÀíÈ±Ë®×´Ì¬
-        if (CGQ3 == 1) { // È±Ë®
+        // ï¿½ï¿½ï¿½ï¿½È±Ë®×´Ì¬
+        if (SENSOR_SEDIMENT == 1) { // È±Ë®
             rt_mutex_take(data_mutex, RT_WAITING_FOREVER);
             CGQ3_duration++;
             rt_mutex_release(data_mutex);
-						//rt_kprintf("[Waterlevel] ÒÑ¾­È±Ë®: %uÃë\r\n", lack_duration);
-        } else { // »Ö¸´¹©Ë®
+						//rt_kprintf("[Waterlevel] ï¿½Ñ¾ï¿½È±Ë®: %uï¿½ï¿½\r\n", lack_duration);
+        } else { // ï¿½Ö¸ï¿½ï¿½ï¿½Ë®
             if (CGQ3_duration > 0) {
                 rt_mutex_take(data_mutex, RT_WAITING_FOREVER);
                 CGQ3_duration = 0;
@@ -73,7 +77,7 @@ void Waterlevel_entry(void *parameter) {
 
             }
         }
-				if(last_report_time==30)
+				if(last_report_time==WATERLEVEL_REPORT_SEC)
 				{
 					last_report_time=0;
 					memset(send_data,0,sizeof(send_data));							
@@ -81,7 +85,7 @@ void Waterlevel_entry(void *parameter) {
 					Aliyun_Property_Reported(send_data);
 				}
 				last_report_time++;
-        rt_thread_mdelay(1000); // ¼ì²â¼ä¸ô1Ãë
+        rt_thread_mdelay(1000); // ï¿½ï¿½ï¿½ï¿½ï¿½1ï¿½ï¿½
     }
 }
 
@@ -97,9 +101,9 @@ int Waterlevel_APP_init(void) {
 	
 	Waterlevel_APPID = rt_thread_create("Waterlevel_APP",
 													&Waterlevel_entry, RT_NULL,
-													WATERLEVEL_STACK_SIZE,  // ½¨Òé¶ÑÕ»´óÐ¡500×Ö½Ú
-													WATERLEVEL_PRIORITY,    // ÖÐµÈÓÅÏÈ¼¶
-													WATERLEVEL_TIMESLICE     // Ê±¼äÆ¬10 ticks
+													WATERLEVEL_STACK_SIZE,  // ï¿½ï¿½ï¿½ï¿½ï¿½Õ»ï¿½ï¿½Ð¡500ï¿½Ö½ï¿½
+													WATERLEVEL_PRIORITY,    // ï¿½Ðµï¿½ï¿½ï¿½ï¿½È¼ï¿½
+													WATERLEVEL_TIMESLICE     // Ê±ï¿½ï¿½Æ¬10 ticks
 	);
 
 	if (Waterlevel_APPID != RT_NULL) {
