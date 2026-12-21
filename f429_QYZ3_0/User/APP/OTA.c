@@ -1,0 +1,283 @@
+#include "OTA.h"
+#include "main.h"
+#include "rtthread.h"
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include "esp7s.h"
+#include "aiot_mqtt_data.h"
+#include "flsh_flash.h"
+#include "net_work.h"
+#include "aiot_mqtt_data.h"
+#include "input_output.h"
+
+
+rt_thread_t OTA_APPID;
+uint8_t ota_flag = 0;
+
+struct rt_event ota_download_event;
+
+	/* CRC 校验模式选择 */
+const uint16_t crc_ibm_table[256] = {
+    0x0000, 0xc0c1, 0xc181, 0x0140, 0xc301, 0x03c0, 0x0280, 0xc241,
+    0xc601, 0x06c0, 0x0780, 0xc741, 0x0500, 0xc5c1, 0xc481, 0x0440,
+    0xcc01, 0x0cc0, 0x0d80, 0xcd41, 0x0f00, 0xcfc1, 0xce81, 0x0e40,
+    0x0a00, 0xcac1, 0xcb81, 0x0b40, 0xc901, 0x09c0, 0x0880, 0xc841,
+    0xd801, 0x18c0, 0x1980, 0xd941, 0x1b00, 0xdbc1, 0xda81, 0x1a40,
+    0x1e00, 0xdec1, 0xdf81, 0x1f40, 0xdd01, 0x1dc0, 0x1c80, 0xdc41,
+    0x1400, 0xd4c1, 0xd581, 0x1540, 0xd701, 0x17c0, 0x1680, 0xd641,
+    0xd201, 0x12c0, 0x1380, 0xd341, 0x1100, 0xd1c1, 0xd081, 0x1040,
+    0xf001, 0x30c0, 0x3180, 0xf141, 0x3300, 0xf3c1, 0xf281, 0x3240,
+    0x3600, 0xf6c1, 0xf781, 0x3740, 0xf501, 0x35c0, 0x3480, 0xf441,
+    0x3c00, 0xfcc1, 0xfd81, 0x3d40, 0xff01, 0x3fc0, 0x3e80, 0xfe41,
+    0xfa01, 0x3ac0, 0x3b80, 0xfb41, 0x3900, 0xf9c1, 0xf881, 0x3840,
+    0x2800, 0xe8c1, 0xe981, 0x2940, 0xeb01, 0x2bc0, 0x2a80, 0xea41,
+    0xee01, 0x2ec0, 0x2f80, 0xef41, 0x2d00, 0xedc1, 0xec81, 0x2c40,
+    0xe401, 0x24c0, 0x2580, 0xe541, 0x2700, 0xe7c1, 0xe681, 0x2640,
+    0x2200, 0xe2c1, 0xe381, 0x2340, 0xe101, 0x21c0, 0x2080, 0xe041,
+    0xa001, 0x60c0, 0x6180, 0xa141, 0x6300, 0xa3c1, 0xa281, 0x6240,
+    0x6600, 0xa6c1, 0xa781, 0x6740, 0xa501, 0x65c0, 0x6480, 0xa441,
+    0x6c00, 0xacc1, 0xad81, 0x6d40, 0xaf01, 0x6fc0, 0x6e80, 0xae41,
+    0xaa01, 0x6ac0, 0x6b80, 0xab41, 0x6900, 0xa9c1, 0xa881, 0x6840,
+    0x7800, 0xb8c1, 0xb981, 0x7940, 0xbb01, 0x7bc0, 0x7a80, 0xba41,
+    0xbe01, 0x7ec0, 0x7f80, 0xbf41, 0x7d00, 0xbdc1, 0xbc81, 0x7c40,
+    0xb401, 0x74c0, 0x7580, 0xb541, 0x7700, 0xb7c1, 0xb681, 0x7640,
+    0x7200, 0xb2c1, 0xb381, 0x7340, 0xb101, 0x71c0, 0x7080, 0xb041,
+    0x5000, 0x90c1, 0x9181, 0x5140, 0x9301, 0x53c0, 0x5280, 0x9241,
+    0x9601, 0x56c0, 0x5780, 0x9741, 0x5500, 0x95c1, 0x9481, 0x5440,
+    0x9c01, 0x5cc0, 0x5d80, 0x9d41, 0x5f00, 0x9fc1, 0x9e81, 0x5e40,
+    0x5a00, 0x9ac1, 0x9b81, 0x5b40, 0x9901, 0x59c0, 0x5880, 0x9841,
+    0x8801, 0x48c0, 0x4980, 0x8941, 0x4b00, 0x8bc1, 0x8a81, 0x4a40,
+    0x4e00, 0x8ec1, 0x8f81, 0x4f40, 0x8d01, 0x4dc0, 0x4c80, 0x8c41,
+    0x4400, 0x84c1, 0x8581, 0x4540, 0x8701, 0x47c0, 0x4680, 0x8641,
+    0x8201, 0x42c0, 0x4380, 0x8341, 0x4100, 0x81c1, 0x8081, 0x4040,
+};
+
+uint16_t calculate_crc16_ibm(uint8_t const *buffer, size_t len)
+{
+    uint16_t crc = 0x0000;
+    uint8_t lut;
+
+    while (len--) {
+        lut = (crc ^ (*buffer++)) & 0xFF;
+        crc = (crc >> 8) ^ crc_ibm_table[lut];
+    }
+    return crc;
+}
+
+void OTA_entry(void *parameter){
+	
+	uint8_t OTA_Status = 0;
+	uint8_t step = 0;
+	uint8_t step_old = 0;
+	uint32_t Current_download_Cont = 0;
+	rt_err_t result;
+	uint8_t Test_buff[512];				//测试缓冲区
+	uint8_t OTA_ERR = 0;
+	/* 上次上报的进度 step (1~100),用于避免每次 block 都上报 */
+	static uint8_t last_reported_step = 0;
+	rt_thread_suspend(OTA_APPID);	          		//挂起 OTA 任务
+	rt_schedule();
+	while(1){
+		switch(OTA_Status){
+			case 0:{			//检查版本
+				if(strstr(CURRENT_VERSIONS,ota_data.version)){		//判断云端下发的版本是否与当前版本相同
+					rt_kprintf("\r\n版本一致\r\n");
+					Aliyun_Progress_Reported(100);				//上报进度 100
+					Aliyun_version_Reported(CURRENT_VERSIONS);	//上传当前版本
+					OTA_Status = 100;
+					ota_flag = 0;
+				}else{		//版本不同 OTA 升级
+					rt_kprintf("\r\n开始获取升级包\r\n");
+					/* OTA 开始:挂起会塞业务消息到 MQ 的 task,但保留:
+					 *   - Aliot_APP (MQTT publish 主线程,OTA download request 走它)
+					 *   - NET_WORK   (网络连接管理,OTA 收不到 reply)
+					 *   - Local_Save_APP (flash 写,不然写 OTA 数据会冲突)
+					 *   - AI_WB2/ESP/WH_BLE (底层驱动,不能停)
+					 * 反正 OTA 完会重启,不需要 resume */
+					g_ota_in_progress = 1;
+					{
+						rt_thread_t t;
+						const char *suspend_list[] = {
+							"Sensor_APP",
+							"Waterlevel_APP",
+							"ChangeWater_APP",
+							"RinsePump_APP",
+							"PUMP",
+							"PUMP_APP",
+							"Germicidal_APP",
+							"LED_APP",
+							"Temp5_APP", "Temp6_APP", "Temp7_APP",
+							"voice",
+							NULL
+						};
+						for (int i = 0; suspend_list[i]; i++) {
+							t = rt_thread_find((char *)suspend_list[i]);
+							if (t != RT_NULL) {
+								rt_thread_suspend(t);
+								rt_kprintf("[OTA] suspended %s\r\n", suspend_list[i]);
+							}
+						}
+					}
+					rt_thread_mdelay(50);
+					OTA_Status = 1;
+					SystemLED_State(5);
+				}
+			}break;
+			case 1:{			//擦除 APP2 升级区
+				uint16_t crc16;
+				if(connect_status == 0){		//判断 wifi 是否连接
+					rt_thread_mdelay(1000);
+				}else{
+					if(ota_data.size > 256){		//文件长度大于 256
+						Current_download_Cont = 0;
+						OTA_ERR = 0;
+						STMFLASH_Clear_APP2();
+						rt_thread_mdelay(100);
+						Aliyun_OTA_Download_Reported(ota_data.streamId,256,Current_download_Cont);		//请求下载数据包
+						result = rt_event_recv(&ota_download_event, (EVENT_OTA_DOWNLOAD),	//等待下载数据
+												  RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR,
+												  2000, NULL);
+						if(result == RT_EOK){
+							crc16 = ota_data.data[ota_data.bSize + 1] <<8 | ota_data.data[ota_data.bSize];		//计算
+							if(calculate_crc16_ibm(ota_data.data,ota_data.bSize) == crc16){
+							rt_kprintf("\r\n校验 OK 写 flash");
+							STMFLASH_Write(APP_OTA_START_ADDR + Current_download_Cont,ota_data.data,ota_data.bSize);	//写入 FLASH
+							STMFLASH_Read(APP_OTA_START_ADDR + Current_download_Cont,Test_buff,ota_data.bSize);			//从 FLASH 读出数据
+								if(memcmp(ota_data.data,Test_buff,ota_data.bSize) != 0){				//比较 Flash 写入是否正确
+									rt_kprintf("Flash 写入错误");
+									OTA_ERR = 1;
+								}else{
+									Current_download_Cont = 256;
+								}
+							}else{
+							rt_kprintf("\r\n校验 fail 写 flash");
+								OTA_ERR = 1;
+							}
+						}
+						if(OTA_ERR == 1){
+							OTA_Status = 0;
+						}else{
+							OTA_Status = 2;
+						}
+					}
+				}
+			}break;
+			case 2:{			//循环获取升级包
+				uint16_t crc16;
+				uint8_t current_step;
+					rt_kprintf("\r\n开始获取升级包\r\n");
+				last_reported_step = 0;  /* 进入 case2 重置进度上报计数器 */
+				while(1){
+					if(connect_status == 0){		//判断 wifi 是否连接
+						rt_thread_mdelay(1000);
+						continue;
+					}
+					if((ota_data.fileLength - Current_download_Cont) > 256){		//剩余长度大于 256
+						Aliyun_OTA_Download_Reported(ota_data.streamId,256,Current_download_Cont);		//请求下载数据包
+						result = rt_event_recv(&ota_download_event, (EVENT_OTA_DOWNLOAD),	//等待下载数据
+												  RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR,
+											  2000, NULL);
+						if(result == RT_EOK){
+							crc16 = ota_data.data[ota_data.bSize + 1] <<8 | ota_data.data[ota_data.bSize];		//计算
+							if(calculate_crc16_ibm(ota_data.data,ota_data.bSize) == crc16){
+							rt_kprintf("\r\n校验 OK 写 flash");
+							if(Current_download_Cont == ota_data.bOffset){			//判断是否为应读取的偏移地址
+								STMFLASH_Write(APP_OTA_START_ADDR + Current_download_Cont,ota_data.data,ota_data.bSize);	//写入 FLASH
+								STMFLASH_Read(APP_OTA_START_ADDR + Current_download_Cont,Test_buff,ota_data.bSize);			//从 FLASH 读出数据
+									if(memcmp(ota_data.data,Test_buff,ota_data.bSize) != 0){				//比较 Flash 写入是否正确
+										rt_kprintf("Flash 写入错误");
+										OTA_ERR = 1;
+										break;
+									}else{
+										Current_download_Cont += ota_data.bSize;
+										/* 上报下载进度给阿里云 (1~100),每 10% 报一次 */
+										current_step = (uint8_t)((Current_download_Cont * 100) / ota_data.fileLength);
+										if (current_step >= last_reported_step + 10) {
+											Aliyun_Progress_Reported(current_step);
+											last_reported_step = current_step;
+										}
+									}
+								}
+							}else{
+							rt_kprintf("\r\n校验 fail 写 flash");
+							}
+						}
+					}else if((ota_data.fileLength - Current_download_Cont) != 0){	//剩余长度小于 256
+						Aliyun_OTA_Download_Reported(ota_data.streamId,(ota_data.fileLength - Current_download_Cont),Current_download_Cont);		//请求下载数据包
+						result = rt_event_recv(&ota_download_event, (EVENT_OTA_DOWNLOAD),	//等待下载数据
+												  RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR,
+											  2000, NULL);
+						if(result == RT_EOK){
+							crc16 = ota_data.data[ota_data.bSize + 1] <<8 | ota_data.data[ota_data.bSize];		//计算
+							if(calculate_crc16_ibm(ota_data.data,ota_data.bSize) == crc16){
+							rt_kprintf("\r\n校验 OK 写 flash");
+							if(Current_download_Cont == ota_data.bOffset){			//判断是否为应读取的偏移地址
+								STMFLASH_Write(APP_OTA_START_ADDR + Current_download_Cont,ota_data.data,ota_data.bSize);	//写入 FLASH
+								STMFLASH_Read(APP_OTA_START_ADDR + Current_download_Cont,Test_buff,ota_data.bSize);			//从 FLASH 读出数据
+									if(memcmp(ota_data.data,Test_buff,ota_data.bSize) != 0){				//比较 Flash 写入是否正确
+										rt_kprintf("Flash 写入错误");
+										OTA_ERR = 1;
+										break;
+									}else{
+										Current_download_Cont += ota_data.bSize;
+										/* 最后一块:直接报 100% */
+										Aliyun_Progress_Reported(100);
+										last_reported_step = 100;
+									}
+								}
+							}else{
+							rt_kprintf("\r\n校验 fail 写 flash");
+							}
+						}
+					}else{												//剩余长度为 0
+						OTA_Status = 0;
+						break;
+					}
+					rt_thread_mdelay(100);
+				}
+				if(OTA_ERR == 1){
+					OTA_Status = 0;
+				}else{
+					OTA_Status = 3;
+				}
+			}break;
+			case 3:{		//OTA 升级完成
+				user_data.Bootloader_fig = 1;
+				save_connect_data(&user_data);
+				HAL_NVIC_SystemReset(); 
+				OTA_Status = 100;
+			}break;
+			case 100:{		//OTA 挂起
+				rt_thread_suspend(OTA_APPID);	          		//挂起 OTA 任务
+				rt_schedule();
+			}break;
+		}	
+	}
+}
+
+
+
+int OTA_init(void){
+	OTA_APPID = RT_NULL;
+	rt_err_t result; 
+	
+	/* 初始化测试打印 */
+    result = rt_event_init(&ota_download_event, "ota_download_event", RT_IPC_FLAG_PRIO);
+    if (result != RT_EOK)
+    {
+        rt_kprintf("init ota_download_event failed.\n");
+        return -1;
+    }
+	OTA_APPID = rt_thread_create("OTA",                  
+                           &OTA_entry, RT_NULL,
+                           OTA_STACK_SIZE,
+                           OTA_PRIORITY,
+                           OTA_TIMESLICE);
+    if (OTA_APPID != RT_NULL)
+        rt_thread_startup(OTA_APPID);
+
+    return RT_EOK;
+}
+
+INIT_APP_EXPORT(OTA_init);
