@@ -12,6 +12,9 @@
 
 /* DC1~DC6 业务宏统一来自 sys_config.h（通过 aiot_mqtt_data.h 包含） */
 
+/* ★ 2026-11: 等待时间/功能开关来自设备配置(默认值 = 原来写死的值) */
+#define DR()    (dev_cfg())
+
 /* ========================================================================== */
 /*          排污状态机                                                          */
 /*                                                                            */
@@ -39,8 +42,8 @@ static void drainage_release_lock(void)
 static inline uint16_t drainage_get_pump_power(void)
 {
     if (sched_mod_on(&aliot_data, SCHED_MOD_CIRCULATION)) {
-        return (uint16_t)(sched_mod_gear(&aliot_data, SCHED_MOD_CIRCULATION) * 100 +
-                          (sched_mod_gear(&aliot_data, SCHED_MOD_CIRCULATION) > 0 ? 300 : 0));
+        /* 档位换算统一走 pump_gear_to_power(), 斜率/截距可配 */
+        return pump_gear_to_power(sched_mod_gear(&aliot_data, SCHED_MOD_CIRCULATION));
     }
     return 0;
 }
@@ -53,7 +56,7 @@ void Drainage_entry(void *parameter) {
   while (1) {
     switch (drainage_state) {
       case 0: /* 空闲状态 */
-        if (aliot_data.DrainageCmd == 1) {
+        if ((dev_cfg_feat(DEV_FEAT_DRAINAGE) != 0U) && (aliot_data.DrainageCmd == 1)) {
           /* 排污期间禁止 PUMP_APP 或其他动作重新驱动循环泵。 */
           if (g_action_lock != 0U) {
             break;
@@ -72,7 +75,6 @@ void Drainage_entry(void *parameter) {
         if (aliot_data.DrainageCmd == 2) {
           /* 打开排污阀和强排阀 */
           Filter_Valve_ON;
-					Forced_Valve_ON;
           drainage_wait_tick = rt_tick_get() / 1000;
           drainage_state = 2;
           rt_kprintf("[Drainage] Filter valve opened, waiting 5s for sewage pump\r\n");
@@ -97,7 +99,7 @@ void Drainage_entry(void *parameter) {
           drainage_wait_tick = rt_tick_get() / 1000;
           drainage_state = 4;
           rt_kprintf("[Drainage] Cancelled while waiting for sewage pump\r\n");
-        } else if ((rt_tick_get() / 1000) - drainage_wait_tick >= 5) {
+        } else if ((rt_tick_get() / 1000) - drainage_wait_tick >= DR()->drain_valve_wait_sec) {
           Sewage_pump_ON;
           drainage_wait_tick = rt_tick_get() / 1000;
           rt_kprintf("[Drainage] Sewage pump ON\r\n");
@@ -119,7 +121,7 @@ void Drainage_entry(void *parameter) {
         break;
 
       case 4: /* 停止恢复：等待1秒让强排阀稳定关闭 */
-        if ((rt_tick_get() / 1000) - drainage_wait_tick >= 1) {
+        if ((rt_tick_get() / 1000) - drainage_wait_tick >= DR()->drain_settle_sec) {
           /* pump1(power) 内部会自动开回水阀+等5s+启泵 */
           uint16_t power = drainage_get_pump_power();
           if (power) {

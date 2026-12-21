@@ -10,7 +10,7 @@
 #include "OTA.h"
 
 rt_mq_t WL_SENSOR_DATA_MQ;
-uint32_t CGQ1_duration = 0, CGQ2_duration = 0, CGQ3_duration = 0;      // ����ȱˮʱ�����룩
+uint32_t CGQ1_duration = 0, CGQ2_duration = 0, CGQ3_duration = 0, CGQ4_duration = 0;      // ����ȱˮʱ�����룩
 static rt_mutex_t data_mutex = RT_NULL; // ������
 
 /* 上报周期(秒). ★ 2026-10-31 用户反馈"上报太频繁" -> 30 s -> **120 s**.
@@ -27,7 +27,7 @@ void Waterlevel_entry(void *parameter) {
     uint32_t last_report_time = 0;
     int CGQ1_stable_state = 0,CGQ2_stable_state = 0,CGQ3_stable_state = 0;
     rt_thread_mdelay(200); // ��ʼ���ӳ�
-		char send_data[100];
+		char send_data[160];
     // ��ʼ��������
     if (data_mutex == RT_NULL) {
         data_mutex = rt_mutex_create("water_mutex", RT_IPC_FLAG_FIFO);
@@ -36,7 +36,7 @@ void Waterlevel_entry(void *parameter) {
     while (1) {
 
         // ����ȱˮ״̬
-        if (SENSOR_PUMP_BAY == 1) { // ȱˮ
+        if (SENSOR_CLEAN_WATER == 1) { // ȱˮ
             rt_mutex_take(data_mutex, RT_WAITING_FOREVER);
              CGQ1_duration++;
             rt_mutex_release(data_mutex);
@@ -77,11 +77,35 @@ void Waterlevel_entry(void *parameter) {
 
             }
         }
+				/* salt tank (saltwater model): only count/report when a channel is configured */
+				if (io_cgq_role_valid(DEV_CGQ_ROLE_SALT_TANK) != 0U) {
+					if (SENSOR_SALT_TANK == 1) {
+						rt_mutex_take(data_mutex, RT_WAITING_FOREVER);
+						CGQ4_duration++;
+						rt_mutex_release(data_mutex);
+					} else if (CGQ4_duration > 0) {
+						rt_mutex_take(data_mutex, RT_WAITING_FOREVER);
+						CGQ4_duration = 0;
+						rt_mutex_release(data_mutex);
+					}
+				}
 				if(last_report_time==WATERLEVEL_REPORT_SEC)
 				{
 					last_report_time=0;
 					memset(send_data,0,sizeof(send_data));							
-					snprintf(send_data, sizeof(send_data), "{\"Lack_of_water\":%u,\"Filter_of_water\":%u,\"Sediment_of_water\":%u}", CGQ1_duration,CGQ2_duration,CGQ3_duration);
+					/* ★ 云端物模型的老字段名一个都不动(契约): Lack_of_water / Filter_of_water /
+					 *   Sediment_of_water 仍是这三个名字, 语义改由"角色"决定(清水仓/过滤仓/沉淀仓)。
+					 *   盐箱是新增能力: 只有配了 sensor.salt_tank 才追加 Salt_of_water,
+					 *   没配就不带该字段(否则云端没建模 -> 整条上报被 5092 拒收, 会连累前三个)。 */
+					if (io_cgq_role_valid(DEV_CGQ_ROLE_SALT_TANK) != 0U) {
+						snprintf(send_data, sizeof(send_data),
+							"{\"Lack_of_water\":%u,\"Filter_of_water\":%u,\"Sediment_of_water\":%u,\"Salt_of_water\":%u}",
+							CGQ1_duration, CGQ2_duration, CGQ3_duration, CGQ4_duration);
+					} else {
+						snprintf(send_data, sizeof(send_data),
+							"{\"Lack_of_water\":%u,\"Filter_of_water\":%u,\"Sediment_of_water\":%u}",
+							CGQ1_duration, CGQ2_duration, CGQ3_duration);
+					}
 					Aliyun_Property_Reported(send_data);
 				}
 				last_report_time++;

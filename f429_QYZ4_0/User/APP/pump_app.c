@@ -26,45 +26,17 @@ static uint8_t Week[8] = {0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40};
 *		参数:
                 Pump_type  水泵控制函数指针，宏定义
                 power      水泵档位
+*	★ 2026-11: 原来的 switch 表(1->400 ... 7->1000)换成统一换算
+*	   pump_gear_to_power(), 斜率/截距来自设备配置(pump.gear_offset/step),
+*	   默认值与原表逐档一致, 所以行为不变。
 */
 void Pump_gear_app(void (*Pump_type)(uint16_t), uint8_t power)
 {
-	//rt_kprintf("%s pump %d\r\n",Pump_type==pump1?"循环":"造浪",power);
-    switch (power)
-    {
-    case 0: {
+    if (power == 0U) {
         Pump_type(0);
+        return;
     }
-    break;
-    case 1: {
-        Pump_type(400);
-    }
-    break;
-    case 2: {
-        Pump_type(500);
-    }
-    break;
-    case 3: {
-        Pump_type(600);
-    }
-    break;
-    case 4: {
-        Pump_type(700);
-    }
-    break;
-    case 5: {
-        Pump_type(800);
-    }
-    break;
-    case 6: {
-        Pump_type(900);
-    }
-    break;
-    case 7: {
-        Pump_type(1000);
-    }
-    break;
-    }
+    Pump_type(pump_gear_to_power(power));
 }
 
 /* 当前命中窗口的档位: 段级 gear 非 0 用段级, 为 0 继承模块级档位.
@@ -88,7 +60,7 @@ void PUMP_APP_entry(void *parameter)
             && aliot_data.Change_Water.ChangeWater !=1 &&
             aliot_data.Rinse.RinsePump !=1 && g_action_lock == 0)
         { // 判断是否在规定时间
-            if (aliot_data.Lack_water && CGQ1_duration > 5)
+            if (aliot_data.Lack_water && dev_cfg_feat(DEV_FEAT_LACK_WATER_GUARD) != 0U && CGQ1_duration > (uint32_t)dev_cfg()->pump_lack_guard_sec)
             {
                 Pump_gear_app(Circulating_pump, 0); // 缺水时关闭循环泵
             }
@@ -98,7 +70,8 @@ void PUMP_APP_entry(void *parameter)
             }
         }
         // 造浪泵的档位控制逻辑
-        if (sched_module_should_run(&aliot_data, SCHED_MOD_WAVEPUMP,
+        if (dev_cfg_feat(DEV_FEAT_WAVE_PUMP) != 0U &&
+            sched_module_should_run(&aliot_data, SCHED_MOD_WAVEPUMP,
                 RTC_ctrl.GetTime.Hours, RTC_ctrl.GetTime.Minutes,
                 Week[RTC_ctrl.GetDate.WeekDay])
             && aliot_data.Change_Water.ChangeWater !=1 &&
@@ -108,7 +81,7 @@ void PUMP_APP_entry(void *parameter)
 #endif
 				)
         { // 判断是否在规定时间
-            if (aliot_data.Filter_water && CGQ1_duration > 5)
+            if (aliot_data.Filter_water && dev_cfg_feat(DEV_FEAT_LACK_WATER_GUARD) != 0U && CGQ1_duration > (uint32_t)dev_cfg()->pump_lack_guard_sec)
             {
                 Pump_gear_app(Wave_pump, 0); // 缺水时关闭造浪泵
             }

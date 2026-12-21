@@ -37,11 +37,13 @@ extern "C" {
  * ========================================================================== */
 
 /* 配置 blob 在 struct Aliot_data 里占的字节数(见 aliot_data_types.h).
- * blob = 8 字节头 + TLV 列表; 只存"非默认值"的项, 所以 256 字节足够
- * 放下一份"整机全定制"的配置(约 50 项 x 5 字节)。
+ * blob = 8 字节头 + TLV 列表; 只存"非默认值"的项.
+ * ★ 512 是按最坏情况留的: 78 项全部改掉约 290 字节, 再留一倍余量给以后加的项。
+ *   别为了省 Flash 压小它 —— 一旦现场整机定制存不下, 表现是"下发回 err,
+ *   一部分配置生效一部分没生效", 比多占几百字节难查得多。
  * ★ 这个数字**进 Flash 布局**: 改它 -> sizeof(struct Aliot_data) 变 ->
  *   ALIOT_STORE_VERSION 必须 +1 并补迁移(见 aliot_data_store.h)。 */
-#define DEV_CFG_BLOB_SIZE          256U
+#define DEV_CFG_BLOB_SIZE          512U
 
 /* blob 头魔数 "DCFG" */
 #define DEV_CFG_MAGIC              0x47464344UL
@@ -60,27 +62,41 @@ extern "C" {
 /* ==========================================================================
  * DC 角色: 业务代码只说"我要开冲洗泵", 具体是第几个 DC 口由配置决定.
  * 0 = 该角色不接任何口(禁用), 1..9 = DC 口号 (9 = 杀菌灯通道)
+ *
+ * ★ 7/8 号口**不是"预留"**: 板上 DC7 接 Temp6、DC8 接 Temp5 —— 就是用户说的
+ *   "自定义口 1 / 自定义口 2"(云端属性 Temp5/Temp6 + 各自的时间策略)。
+ *   角色名按**驱动它的业务**命名; 早先 sys_config.h 写着"DC7/DC8 保留未使用"
+ *   是过期注释, 实际是 Temp5.c / Temp6.c 直接写引脚 —— 现在它们也走角色层了。
+ *   角色号与口号仍然一一对应(TEMP6=7->DC7, TEMP5=8->DC8), 所以默认映射不变。
  * ========================================================================== */
 #define DEV_DC_ROLE_NONE            0U
-#define DEV_DC_ROLE_WASH_PUMP       1U   /* 冲洗泵 / 反冲洗泵     */
-#define DEV_DC_ROLE_FILTER_VALVE    2U   /* 强排电子球阀          */
-#define DEV_DC_ROLE_SEWAGE_PUMP     3U   /* 排污泵                */
+#define DEV_DC_ROLE_RINSE_PUMP       1U   /* 冲洗泵 / 反冲洗泵     */
+#define DEV_DC_ROLE_DRAINAGE_VALVE    2U   /* 强排电子球阀          */
+#define DEV_DC_ROLE_DRAINAGE_PUMP     3U   /* 排污泵                */
 #define DEV_DC_ROLE_BACKWATER_VALVE 4U   /* 回水电子球阀          */
 #define DEV_DC_ROLE_REFILL_VALVE    5U   /* 补水电子球阀          */
-#define DEV_DC_ROLE_BACKWASH_VALVE  6U   /* 反冲洗电子球阀        */
-#define DEV_DC_ROLE_AUX1            7U   /* 预留 / 定制通道 1     */
-#define DEV_DC_ROLE_AUX2            8U   /* 预留 / 定制通道 2     */
+#define DEV_DC_ROLE_FORCE_VALVE  6U   /* 反冲洗电子球阀        */
+#define DEV_DC_ROLE_TEMP6           7U   /* 自定义口 1 = DC7, 由 Temp6 模块驱动 */
+#define DEV_DC_ROLE_TEMP5           8U   /* 自定义口 2 = DC8, 由 Temp5 模块驱动 */
 #define DEV_DC_ROLE_GERMICIDAL      9U   /* 杀菌灯                */
-#define DEV_DC_ROLE_COUNT           10U  /* 含 0 号占位           */
+/* 困水仓(默认都不接 = 0; 配了口才启用对应逻辑) */
+#define DEV_DC_ROLE_AGING_PUMP      10U  /* 困水泵 A              */
+#define DEV_DC_ROLE_AGING_VALVE     11U  /* 困水阀 B(循环阀)      */
+#define DEV_DC_ROLE_AGING_REFILL_VALVE 12U /* 补水阀(困水仓) C    */
+#define DEV_DC_ROLE_COUNT           13U  /* 含 0 号占位           */
 #define DEV_DC_PORT_MAX             9U
 
 /* ==========================================================================
  * 水位传感器角色
  * ========================================================================== */
-#define DEV_CGQ_ROLE_PUMP_BAY       0U   /* 泵仓 / 循环泵处水位   */
-#define DEV_CGQ_ROLE_FILTER         1U   /* 过滤仓 / 清水仓水位   */
-#define DEV_CGQ_ROLE_SEDIMENT       2U   /* 沉淀仓水位            */
-#define DEV_CGQ_ROLE_COUNT          3U
+/* 四个水位角色: 配置一个角色 = 第几路 CGQ, 上报和判定都从这里走.
+ * 默认: 清水仓=CGQ1, 过滤仓=CGQ2, 沉淀仓=CGQ3, 盐箱=0(不接) */
+#define DEV_CGQ_ROLE_CLEAN_WATER    0U   /* 清水仓(补水/缺水判定)  */
+#define DEV_CGQ_ROLE_FILTER         1U   /* 过滤仓(堵塞反冲洗)     */
+#define DEV_CGQ_ROLE_SEDIMENT       2U   /* 沉淀仓                 */
+#define DEV_CGQ_ROLE_SALT_TANK      3U   /* 盐箱(海水机型, 默认不接) */
+#define DEV_CGQ_ROLE_AGING_TANK     4U   /* 困水仓水位 D(默认不接)   */
+#define DEV_CGQ_ROLE_COUNT          5U
 
 /* ==========================================================================
  * 功能位: 同一份固件靠它开关一整套业务(专属定制时不必裁代码)
@@ -110,6 +126,8 @@ extern "C" {
 #define DEV_CFG_F_READONLY          0x01U  /* 只读(本机固件信息, 下发会被拒) */
 #define DEV_CFG_F_FACTORY           0x02U  /* 只允许本地 shell 改(产线/调试) */
 #define DEV_CFG_F_DANGER            0x04U  /* 会影响接线/安全, 变更时打醒目日志 */
+#define DEV_CFG_F_FEATBIT           0x08U  /* 这是 feat_mask 里的一位: 默认值按机型推 */
+#define DEV_CFG_F_DISABLE_ON_BAD    0x10U  /* 数据越界时置 0(禁用), 而不是钳到边界 */
 
 /* ==========================================================================
  * 运行时配置结构体
@@ -153,6 +171,13 @@ struct Dev_cfg
 	uint16_t refill_low_confirm_sec;       /* 缺水确认(启动防抖) */
 	uint16_t refill_high_confirm_sec;      /* 有水确认(停止防抖) */
 	uint16_t refill_max_run_sec;           /* 补水最长保护 */
+	uint16_t aging_refill_low_confirm_sec; /* 困水仓: 缺水持续多久才开补水阀 C */
+	uint16_t aging_refill_high_confirm_sec;/* 困水仓: 有水持续多久才关补水阀 C */
+	uint16_t aging_refill_max_run_sec;     /* 困水仓: 单次补水最长保护(超时关阀并锁存) */
+	uint16_t rinse_pump_max_on_sec;        /* 冲洗泵单次最长通电(0=不限); 只在时长源头钳位, 不做全局闸门 */
+	uint16_t rinse_pump_run_sec;           /* 冲洗泵间歇: 连续运行秒数(0=关闭间歇) */
+	uint16_t rinse_pump_rest_sec;          /* 冲洗泵间歇: 休息秒数(0=关闭间歇) */
+	uint16_t rinse_time_max_sec;           /* 冲洗时长上限(秒), 默认3600; 台架连夜测试可调大, 最大24h */
 
 	/* ---- 换水(秒) ---- */
 	uint16_t change_valve_wait_sec;        /* 开强排阀 -> 开排污泵 */
@@ -162,6 +187,9 @@ struct Dev_cfg
 	uint16_t change_pulse_on_sec;          /* 组合抽水阶段: 每周期开多久 */
 	uint16_t change_short_threshold_sec;   /* 小于它走"短时模式" */
 	uint16_t change_ph_trigger_sec;        /* PH 低于目标持续多久触发自动换水 */
+	uint16_t change_circ_power_start;      /* 换水第 5 阶段: 循环泵起始功率(%) */
+	uint16_t change_circ_power_step;       /* 换水第 5 阶段: 补水跟不上时每次加多少 */
+	uint16_t change_circ_power_max;        /* 换水第 5 阶段: 加到这个功率为止 */
 	uint16_t change_final_rinse_sec;       /* 最终冲洗 */
 	uint16_t change_stage1_sec;            /* 排水第 1 段基础时长 */
 	uint16_t change_second_div;            /* 第 2 段 = 总时间 / 它 */
@@ -186,6 +214,7 @@ struct Dev_cfg
 	uint16_t pump_gear_offset;             /* 档位功率: power = offset + gear*step */
 	uint16_t pump_gear_step;
 	uint16_t waterlevel_report_sec;        /* 水位持续时长上报周期 */
+	uint16_t feed_pump_protect_sec;        /* 喂食时循环泵保护时长 */
 
 	/* ---- 保留区: 以后加字段从这里往后追加即可 ---- */
 	uint16_t reserved_tail;
@@ -274,6 +303,9 @@ void dev_cfg_load_from_aliot(void);
 
 /* 云端/蓝牙下发入口: value 是 params.DeviceConfig 的值(对象或 JSON 字符串).
  * local=1 表示本机命令(允许改 factory-only 项). 返回 0 = 已生效. */
+/* 主动上报当前配置(联网时调一次; 与 {"read":1} 的回读同格式) */
+void dev_cfg_report_now(void);
+
 int dev_cfg_handle_property(struct cJSON *value, uint8_t local);
 
 /* 与出厂默认不同的项数 */

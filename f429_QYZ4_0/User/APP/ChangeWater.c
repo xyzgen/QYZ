@@ -21,6 +21,14 @@
 
 /* DC1~DC6 业务宏统一来自 sys_config.h（通过 aiot_mqtt_data.h 包含） */
 
+/* ★ 2026-11: 时序/阈值全部来自设备配置(默认值 = 原来写死的值) */
+#define CW()                     (dev_cfg())
+
+/* 排污泵所接物理通道的电流(A). 角色没接通道时按 0 A 处理:
+ * "没接"绝不能被误判成"在抽水", 也不能被误判成"抽空". */
+#define SEWAGE_CURRENT_A()       ((io_dc_port(DEV_DC_ROLE_DRAINAGE_PUMP) >= 1U) ? \
+                                  dc_current_get_avg((dc_current_channel_t)(io_dc_port(DEV_DC_ROLE_DRAINAGE_PUMP) - 1U)) : 0.0f)
+
 #define Circulating_pump 		pump1		//循环泵
 
 //#define CLOSE_Miry_pump 			Colse_pump2()		//排污泵
@@ -54,6 +62,10 @@ static uint8_t s_active_error_dev;                       /* 报错设备号(清�
 static uint8_t g_change_water_drained;
 
 /* 阶段 5 的循环泵档位(70%起, 补水跟不上时逐级 +10%, 上限 100%) */
+/* ★ 2026-11: 起始/步进/上限来自设备配置(pump.change_circ_power_*), 默认 700/100/1000 */
+#define STAGE5_POWER_START   ((uint16_t)dev_cfg()->change_circ_power_start)
+#define STAGE5_POWER_STEP    ((uint16_t)dev_cfg()->change_circ_power_step)
+#define STAGE5_POWER_MAX     ((uint16_t)dev_cfg()->change_circ_power_max)
 static uint16_t g_stage5_circ_power = 700U;
 
 static int flow_index(work_task_t task)
@@ -192,6 +204,7 @@ uint16_t work_fault_current(void)
 #define SEWAGE_DRAIN_CYCLES      ((uint8_t)dev_cfg()->sewage_drain_cycles)
 #define SEWAGE_DRAIN_MIN_MS      ((uint32_t)dev_cfg()->sewage_drain_min_sec * 1000U)
 #define SEWAGE_DRAIN_DIAG_MS     5000U   /* 诊断打印间隔(纯日志, 不参与判定) */
+#define SEWAGE_DRAIN_STALL_MS    ((uint32_t)dev_cfg()->sewage_drain_stall_sec * 1000U)
 
 typedef struct {
     uint8_t  started;
@@ -314,12 +327,24 @@ uint8_t sewage_drain_is_stalled(void)
  * backwater_sec/circulation_sec/total_sec 都是累计时刻，不是各段单独时长。
  */
 /* ========================================================================== */
+/* 智能强排换水(smart_force=1): 流程和普通换水一样, 只是"排污阀"换成"强排阀".
+ *   普通: 开 drainage_valve(排污阀) 排水
+ *   强排: 开 force_valve(强排阀) 排水, 排污阀保持关闭
+ * 关闭时两个都关, 防止模式中途切换导致某个阀卡在开状态。 */
+#define DRAIN_VALVE_ON()   do { \
+		rt_kprintf("[CW] drain valve = %s (smart_force=%u)\r\n", \
+				   (aliot_data.smart_force != 0U) ? "FORCE(force_valve)" : "DRAIN(drainage_valve)", \
+				   (unsigned)aliot_data.smart_force); \
+		if (aliot_data.smart_force != 0U) { Forced_Valve_ON; } else { Filter_Valve_ON; } } while (0)
+#define DRAIN_VALVE_OFF()  do { Filter_Valve_OFF; Forced_Valve_OFF; } while (0)
+
 #define MANUAL_CHANGE_WATER_PROCESS() \
 do { \
 	switch(ChangeWater_state){ \
 		case 0:{						/* 关循环泵(自动关回水阀)，开强排阀 */ \
 			/* 检查触发标志与互斥锁 */ \
-			if((aliot_data.Change_Water.ChangeWater == 0) || \
+			if((dev_cfg_feat(DEV_FEAT_CHANGE_WATER) == 0U) || \
+			   (aliot_data.Change_Water.ChangeWater == 0) || \
 			   (aliot_data.Change_Water.One_Change_Water_Time == 0) || \
 			   (action_lock_try_acquire_for_change_water() == 0U)){ \
 				break;		/* 未收到指令或锁占用，保持待机 */ \
@@ -336,20 +361,20 @@ do { \
 				(unsigned)change_plan.final_rinse_sec); \
 			g_change_water_active = 1U; \
 			g_change_water_drained = 0U; \
-			g_stage5_circ_power = 700U; \
+			g_stage5_circ_power = STAGE5_POWER_START; \
 			timeout = 0; \
 			if(change_plan.short_mode != 0U){ \
-				Filter_Valve_ON; \
+				DRAIN_VALVE_ON(); \
 				Sewage_pump_ON; \
 				Back_water_UP; \
 				Circulating_pump(700); /* pump1 保留阀门先开 5 秒的硬件保护 */ \
-				pump2(700);	\
+				pump2((uint16_t)dev_cfg()->change_circ_power_start);	\
 				ChangeWater_state = 6; \
 				rt_kprintf("[Change short] four actuators ON, target=%u seconds\r\n", (unsigned)change_plan.total_sec); \
 			}else{ \
 				Circulating_pump(0);	/* 关主循环泵（pump1内部自动关回水阀） */ \
 				pump2(0);	\
-				Filter_Valve_ON;		/* 打开排污电子球阀 */ \
+				DRAIN_VALVE_ON();		/* 打开排污电子球阀 */ \
 				ChangeWater_state = 1; \
 			} \
 		}break; \
@@ -375,9 +400,9 @@ do { \
 			rt_kprintf("ChangeWater_state = %d, timeout = %d\r\n",ChangeWater_state,timeout); \
 			timeout++; \
 			if((g_change_water_drained != 0U) || (timeout >= change_plan.circulation_sec)){ \
-				g_stage5_circ_power = 700U;	/* 阶段5 起始档位; 跟不上再提 */ \
+				g_stage5_circ_power = STAGE5_POWER_START;	/* 阶段5 起始档位; 跟不上再提 */ \
 				Circulating_pump(g_stage5_circ_power); \
-				pump2(700); \
+				pump2((uint16_t)dev_cfg()->change_circ_power_start); \
 				rt_kprintf("ChangeWater_state = %d [Manual timeout=%d pump1(500)]\r\n",ChangeWater_state,timeout); \
 				ChangeWater_state = 4; \
 			} \
@@ -395,7 +420,7 @@ do { \
 				Wash_pump_UP;			/* 强制开反冲洗泵，收尾 30s */ \
 				Circulating_pump(0);	/* 关循环泵 */ \
 				pump2(0);	\
-				Filter_Valve_OFF;		/* 关排污电子球阀 */ \
+				DRAIN_VALVE_OFF();		/* 关排污电子球阀 */ \
 				rt_kprintf("ChangeWater_state = %d [Manual timeout=%d final rinse start]\r\n",ChangeWater_state,timeout); \
 				ChangeWater_state = 5; \
 				timeout = 0;			/* 清零，给 case 6 计时用 */ \
@@ -406,7 +431,7 @@ do { \
 			if(timeout >= change_plan.final_rinse_sec){ \
 				Wash_pump_Down;			/* 修正：关闭反冲洗泵 */ \
 				rt_kprintf("ChangeWater_state = %d\r\n",ChangeWater_state); \
-				if(SENSOR_PUMP_BAY == 0||timeout>=300){			/* 检测到高水位 */ \
+				if(SENSOR_CLEAN_WATER == 0||timeout>=CW()->change_high_water_timeout_sec){			/* 检测到高水位 */ \
 					start_flag = 0; \
 					aliot_data.Change_Water.ChangeWater = 0; \
 					g_change_water_active = 0U; \
@@ -422,7 +447,7 @@ do { \
 			timeout++; \
 			if(timeout >= change_plan.total_sec){ \
 				Sewage_pump_OFF; \
-				Filter_Valve_OFF; \
+				DRAIN_VALVE_OFF(); \
 				Circulating_pump(0); /* 同时关闭循环泵和回水阀 */ \
 				pump2(0);	\
 				Wash_pump_Down; \
@@ -454,7 +479,8 @@ void ChangeWater_entry(void *parameter){
 		/* ========================================================================== */
 		
 		// 自动换水触发：PH超标（间隔限制由小程序控制）
-		if(PH_Value > 0.0f && PH_Value <= 14.0f &&
+		if(dev_cfg_feat(DEV_FEAT_PH_CHANGE_WATER) != 0U &&
+			PH_Value > 0.0f && PH_Value <= 14.0f &&
 			aliot_data.TargetPH > 0.0f && aliot_data.TargetPH <= 14.0f &&
 			PH_Value <= aliot_data.TargetPH && aliot_data.WorkMode == 0 &&
 			aliot_data.Change_Water.ChangeWater == 0 &&
@@ -485,7 +511,7 @@ void ChangeWater_entry(void *parameter){
 				start_flag = 0;
 				Sewage_pump_OFF;
 				Wash_pump_Down;		// 反冲洗泵可能在 case 4 期间被打开, 立即关
-				Filter_Valve_OFF;
+				DRAIN_VALVE_OFF();
 				/* 循环泵:如果还没进 case 4, 保持当前关状态;如果已进 case 4, 关掉 */
 				Circulating_pump(0);
 				Aliyun_Property_Reported("{\"ChangeWater\":0}");
@@ -508,7 +534,7 @@ void ChangeWater_entry(void *parameter){
 				g_change_water_active = 0U;
 				action_lock_release_after_change_water();
 				start_flag = 0;
-				Filter_Valve_OFF;
+				DRAIN_VALVE_OFF();
 				Sewage_pump_OFF;
 				Wash_pump_Down;		// 反冲洗泵可能在 case 4 期间被打开, 立即关
 				/* 回水阀由 pump1() 统一管理，此处无需再开 */
@@ -534,7 +560,7 @@ void ChangeWater_entry(void *parameter){
 						(unsigned)change_plan.total_sec, (unsigned)change_plan.quality_percent);
 					timeout = 0;
 					if(change_plan.short_mode != 0U){
-						Filter_Valve_ON;
+						DRAIN_VALVE_ON();
 						Sewage_pump_ON;
 						Back_water_UP;
 						Circulating_pump(700); /* pump1 保留阀门先开 5 秒的硬件保护 */
@@ -551,7 +577,7 @@ void ChangeWater_entry(void *parameter){
 					timeout++;
 					if(timeout >= CW()->change_valve_wait_sec){
 						timeout = 0;
-						Filter_Valve_ON;			//打开强排电子球阀
+						DRAIN_VALVE_ON();			//打开强排电子球阀
 						ChangeWater_state = 2;
 					}
 				}break;
@@ -570,7 +596,7 @@ void ChangeWater_entry(void *parameter){
 					if(timeout >= change_plan.total_sec){
 						timeout = 0;
 						Sewage_pump_OFF;			//关闭排污泵
-						Filter_Valve_OFF;			//关闭强排电子球阀
+						DRAIN_VALVE_OFF();			//关闭强排电子球阀
 						/* 回水阀由 pump1() 统一管理，此处无需再开 */
 						ChangeWater_state = 4;
 					}
@@ -586,13 +612,13 @@ void ChangeWater_entry(void *parameter){
 				}break;
 				case 5:{						//补水阶段：检测清水仓水位
 					rt_kprintf("ChangeWater_state = %d [Saltwater - Refill]\r\n",ChangeWater_state);
-					if(SENSOR_PUMP_BAY == 0){		//清水仓不在高水位
+					if(SENSOR_CLEAN_WATER == 0){		//清水仓不在高水位
 						Water_replenish_Valve_ON;
 						ChangeWater_state = 6;
 					}
 				}break;
 				case 6:{						//等待补水到高水位
-					if(SENSOR_PUMP_BAY == 1){		//检测到高水位
+					if(SENSOR_CLEAN_WATER == 1){		//检测到高水位
 						Water_replenish_Valve_OFF;
 						start_flag = 0;
 						aliot_data.Change_Water.ChangeWater = 0;
@@ -605,7 +631,7 @@ void ChangeWater_entry(void *parameter){
 					timeout++;
 					if(timeout >= change_plan.total_sec){
 						Sewage_pump_OFF;
-						Filter_Valve_OFF;
+						DRAIN_VALVE_OFF();
 						Circulating_pump(0);
 						Water_replenish_Valve_OFF;
 						start_flag = 0;
@@ -619,9 +645,9 @@ void ChangeWater_entry(void *parameter){
 			}
 		}else{
 			// 日常蒸发补水
-			if(SENSOR_PUMP_BAY == 0 && start_flag == 0){
+			if(SENSOR_CLEAN_WATER == 0 && start_flag == 0){
 				Water_replenish_Valve_ON;
-			}else if(SENSOR_PUMP_BAY == 1){
+			}else if(SENSOR_CLEAN_WATER == 1){
 				Water_replenish_Valve_OFF;
 			}
 			
@@ -629,7 +655,7 @@ void ChangeWater_entry(void *parameter){
 			timeout = 0;
 			if(start_flag == 1){
 				start_flag = 0;
-				Filter_Valve_OFF;
+				DRAIN_VALVE_OFF();
 				Sewage_pump_OFF;
 				/* 回水阀由 pump1() 统一管理，此处无需再开 */
 				Water_replenish_Valve_OFF;
@@ -648,7 +674,7 @@ void ChangeWater_entry(void *parameter){
 				sewage_drain_begin(HAL_GetTick());
 			}
 			if (sewage_drain_update(HAL_GetTick(),
-				dc_current_get_avg(DC_CURRENT_DC3), 1U) != 0U) {
+				SEWAGE_CURRENT_A(), 1U) != 0U) {
 				g_change_water_drained = 1U;
 				rt_kprintf("[Drain] DRAINED -> advance to next stage\r\n");
 			}
@@ -658,11 +684,11 @@ void ChangeWater_entry(void *parameter){
 				sewage_drain_begin(HAL_GetTick());
 			}
 			if (sewage_drain_update(HAL_GetTick(),
-				dc_current_get_avg(DC_CURRENT_DC3), 1U) != 0U) {
-				if (g_stage5_circ_power < 1000U) {
-					g_stage5_circ_power += 100U;
-					if (g_stage5_circ_power > 1000U) {
-						g_stage5_circ_power = 1000U;
+				SEWAGE_CURRENT_A(), 1U) != 0U) {
+				if (g_stage5_circ_power < STAGE5_POWER_MAX) {
+					g_stage5_circ_power = (uint16_t)(g_stage5_circ_power + STAGE5_POWER_STEP);
+					if (g_stage5_circ_power > STAGE5_POWER_MAX) {
+						g_stage5_circ_power = STAGE5_POWER_MAX;
 					}
 					Circulating_pump(g_stage5_circ_power);
 					rt_kprintf("[Drain] refill lagging -> circulation %u%%\r\n",

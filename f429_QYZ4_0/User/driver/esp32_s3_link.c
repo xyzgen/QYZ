@@ -255,8 +255,8 @@ static void process_decoded_frame(const uint8_t *frame, uint16_t length)
         payload[0] <= ESP32_S3_LINK_MQTT_ERROR && link_event_handler != RT_NULL) {
         /* ★ 关键事件一定要有日志: MQTT 连接/断开/错误全靠这一帧传给 STM32,
          *   以前它静默通过, 现场根本看不到"云到底连没连上". */
-        rt_kprintf("[LINK] RX MQTT event=%u (0=disconnected 1=connected 2=error)\r\n",
-                   payload[0]);
+        /*rt_kprintf("[LINK] RX MQTT event=%u (0=disconnected 1=connected 2=error)\r\n",
+                   payload[0]);*/
         link_event_handler(payload[0]);
     } else if (type == ESP32_S3_LINK_MQTT_MESSAGE && payload_length >= 4U && link_message_handler != RT_NULL) {
         topic_length = (uint16_t)payload[0] | ((uint16_t)payload[1] << 8);

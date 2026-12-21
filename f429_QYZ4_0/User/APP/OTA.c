@@ -256,7 +256,7 @@ uint8_t OTA_ERR = 0;
 					break;
 				}
 				if(strcmp(CURRENT_VERSIONS, ota_data.version) == 0){		//判断云端下发的版本是否与当前版本相同
-					rt_kprintf("\r\n版本一致\r\n");
+					rt_kprintf("\r\nversion already current\r\n");
 					Aliyun_Progress_Reported(100);				//上报进度 100
 					Aliyun_version_Reported(CURRENT_VERSIONS);	//上传当前版本
 					OTA_Status = 100;
@@ -266,7 +266,7 @@ uint8_t OTA_ERR = 0;
 				}else{		//版本不同 OTA 升级
 					if (ota_active == 0U) {
 						/* 第一次进入 OTA: 记录起始时刻 + 挂起业务任务 */
-						rt_kprintf("\r\n开始获取升级包\r\n");
+						rt_kprintf("\r\nrequesting OTA package\r\n");
 						ota_begin_tick = rt_tick_get();
 						ota_fail_count = 0;
 						ota_active = 1;
@@ -311,17 +311,17 @@ uint8_t OTA_ERR = 0;
 							}
 							crc16 = ota_data.data[ota_data.bSize + 1] <<8 | ota_data.data[ota_data.bSize];		//计算
 							if(calculate_crc16_ibm(ota_data.data,ota_data.bSize) == crc16){
-							rt_kprintf("\r\n校验 OK 写 flash");
+							rt_kprintf("\r\nverify OK, writing flash");
 							STMFLASH_Write(APP_OTA_START_ADDR + Current_download_Cont,ota_data.data,ota_data.bSize);	//写入 FLASH
 							STMFLASH_Read(APP_OTA_START_ADDR + Current_download_Cont,Test_buff,ota_data.bSize);			//从 FLASH 读出数据
 								if(memcmp(ota_data.data,Test_buff,ota_data.bSize) != 0){				//比较 Flash 写入是否正确
-									rt_kprintf("Flash 写入错误");
+									rt_kprintf("flash write error");
 									OTA_ERR = 1;
 								}else{
 									Current_download_Cont = 256;
 								}
 							}else{
-							rt_kprintf("\r\n校验 fail 写 flash");
+							rt_kprintf("\r\nverify FAIL, flash not written");
 								OTA_ERR = 1;
 							}
 						}
@@ -345,7 +345,7 @@ uint8_t OTA_ERR = 0;
 				uint8_t current_step;
 				uint8_t stall = 0;			/* ★ 连续无进展次数 */
 				uint32_t cont_before = 0;		/* ★ 本轮下载前的进度, 用来判断有没有进展 */
-					rt_kprintf("\r\n开始获取升级包\r\n");
+					rt_kprintf("\r\nrequesting OTA package\r\n");
 				last_reported_step = 0;  /* 进入 case2 重置进度上报计数器 */
 				while(1){
 					/* ★ 内层是 while(1), 外层的超时检查根本轮不到 -> 这里也要查 */
@@ -372,12 +372,12 @@ uint8_t OTA_ERR = 0;
 							}
 							crc16 = ota_data.data[ota_data.bSize + 1] <<8 | ota_data.data[ota_data.bSize];		//计算
 							if(calculate_crc16_ibm(ota_data.data,ota_data.bSize) == crc16){
-							rt_kprintf("\r\n校验 OK 写 flash");
+							rt_kprintf("\r\nverify OK, writing flash");
 							if(Current_download_Cont == ota_data.bOffset){			//判断是否为应读取的偏移地址
 								STMFLASH_Write(APP_OTA_START_ADDR + Current_download_Cont,ota_data.data,ota_data.bSize);	//写入 FLASH
 								STMFLASH_Read(APP_OTA_START_ADDR + Current_download_Cont,Test_buff,ota_data.bSize);			//从 FLASH 读出数据
 									if(memcmp(ota_data.data,Test_buff,ota_data.bSize) != 0){				//比较 Flash 写入是否正确
-										rt_kprintf("Flash 写入错误");
+										rt_kprintf("flash write error");
 										OTA_ERR = 1;
 										break;
 									}else{
@@ -391,7 +391,7 @@ uint8_t OTA_ERR = 0;
 									}
 								}
 							}else{
-							rt_kprintf("\r\n校验 fail 写 flash");
+							rt_kprintf("\r\nverify FAIL, flash not written");
 							}
 						}
 					}else if((ota_data.fileLength - Current_download_Cont) != 0){	//剩余长度小于 256
@@ -402,12 +402,12 @@ uint8_t OTA_ERR = 0;
 						if(result == RT_EOK){
 							crc16 = ota_data.data[ota_data.bSize + 1] <<8 | ota_data.data[ota_data.bSize];		//计算
 							if(calculate_crc16_ibm(ota_data.data,ota_data.bSize) == crc16){
-							rt_kprintf("\r\n校验 OK 写 flash");
+							rt_kprintf("\r\nverify OK, writing flash");
 							if(Current_download_Cont == ota_data.bOffset){			//判断是否为应读取的偏移地址
 								STMFLASH_Write(APP_OTA_START_ADDR + Current_download_Cont,ota_data.data,ota_data.bSize);	//写入 FLASH
 								STMFLASH_Read(APP_OTA_START_ADDR + Current_download_Cont,Test_buff,ota_data.bSize);			//从 FLASH 读出数据
 									if(memcmp(ota_data.data,Test_buff,ota_data.bSize) != 0){				//比较 Flash 写入是否正确
-										rt_kprintf("Flash 写入错误");
+										rt_kprintf("flash write error");
 										OTA_ERR = 1;
 										break;
 									}else{
@@ -418,7 +418,7 @@ uint8_t OTA_ERR = 0;
 									}
 								}
 							}else{
-							rt_kprintf("\r\n校验 fail 写 flash");
+							rt_kprintf("\r\nverify FAIL, flash not written");
 							}
 						}
 					}else{												//剩余长度为 0

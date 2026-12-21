@@ -9,8 +9,9 @@
 #include "pump.h"
 #include "input_output.h"
 
-#define CLOSE_Temp6 	DC7_OFF
-#define OPEN_Temp6 		DC7_ON
+/* 2026-11: 走角色层, 第几路由设备配置 io.temp6 决定(默认 DC7) */
+#define CLOSE_Temp6 	io_dc_write(DEV_DC_ROLE_TEMP6, 0U)
+#define OPEN_Temp6 		io_dc_write(DEV_DC_ROLE_TEMP6, 1U)
 
 static uint8_t Week[8] = {0x00,0x01,0x02,0x04,0x08,0x10,0x20,0x40};
 						//  0     1    2    3    4    5    6     日

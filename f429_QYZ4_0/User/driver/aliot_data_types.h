@@ -150,6 +150,15 @@ struct Aliot_data {
    *     2) blob 里带魔数 + 版本, 读不出来就走"出厂默认"(= 旧固件写死的那份),
    *        所以老设备升级上来行为不变.
    * ★ 它随策略记录一起原子落盘(同一条记录、同一个 CRC), 见 aliot_data_store.h. */
+  /* 困水仓(2026-12): 只占 reserved_pad 的 7 字节, 结构体大小和 blob 偏移都不变,
+ * 所以不需要升 ALIOT_STORE_VERSION —— 老记录里这 7 字节是 0, 正好是"困水仓不启用"的默认值。
+ * 注意: pad 起始偏移是奇数, 先放 1 字节占位再放 u16, 否则编译器插对齐字节会让 blob 偏移变成 193 */
+uint8_t  pad_align0;                /* 对齐占位(奇数偏移) */
+uint16_t aging_of_water;            /* 上报: 困水仓缺水秒数 */
+uint8_t  aging_pump;                /* 云端: 困水仓总闸(1=启用) */
+uint8_t  aging_refill;              /* 上报: 困水仓正在补水(1=C 开) */
+uint8_t  smart_force;               /* 云端: 智能强排换水 */
+uint8_t  reserved_pad[1];           /* 剩余对齐占位: 让 blob 正好落在 192 字节边界 */
   uint8_t dev_cfg_blob[DEV_CFG_BLOB_SIZE];
 };
 

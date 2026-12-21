@@ -174,8 +174,8 @@ static const dc_channel_map_t dc_channel_map[DC_CURRENT_CHANNEL_MAX] = {
     { &hadc3, ADC_CHANNEL_1,  "DC4", "DC4_status", "back water valve" }, /* 24V_IADC8  PA1 */
     { &hadc3, ADC_CHANNEL_0,  "DC5", "DC5_status", "replenish valve" },  /* 24V_IADC7  PA0 */
     { &hadc3, ADC_CHANNEL_8,  "DC6", "DC6_status", "backwash valve" },   /* 24V_IADC5  PF10 */
-    { &hadc3, ADC_CHANNEL_7,  "DC7", "DC7_status", "reserved" },         /* 24V_IADC4  PF9 */
-    { &hadc3, ADC_CHANNEL_6,  "DC8", "DC8_status", "reserved" },         /* 24V_IADC2  PF8 */
+    { &hadc3, ADC_CHANNEL_7,  "DC7", "DC7_status", "temp6 (custom 1)" },         /* 24V_IADC4  PF9 */
+    { &hadc3, ADC_CHANNEL_6,  "DC8", "DC8_status", "temp5 (custom 2)" },         /* 24V_IADC2  PF8 */
     { &hadc3, ADC_CHANNEL_5,  "DC9", "DC9_status", "germicidal lamp" },  /* 24V_IADC1  PF7 */
 };
 
@@ -428,7 +428,7 @@ uint8_t dc_current_zero_save(void)
      *   一起写成 0(整个扇区被擦掉重写)。用户_data 由 main() 的
      *   read_connect_data() 填充, 这里用 g_connect_data_ready 确认它已完成。 */
     if (g_connect_data_ready == 0U) {
-        rt_kprintf("[DC zero] 连接数据还没从 Flash 读出来, 拒绝写 Flash\r\n");
+        rt_kprintf("[DC zero] connect data not loaded from flash yet, refuse to write\r\n");
         return 0U;
     }
     for (index = 0U; index < DC_CURRENT_ZERO_SLOTS; index++) {
@@ -459,7 +459,7 @@ void dc_current_zero_clear(void)
     if (g_connect_data_ready != 0U) {
         save_connect_data(&user_data);
     } else {
-        rt_kprintf("[DC zero] 连接数据还没从 Flash 读出来, 拒绝写 Flash\r\n");
+        rt_kprintf("[DC zero] connect data not loaded from flash yet, refuse to write\r\n");
     }
 }
 
@@ -818,14 +818,20 @@ static void dc_boot_calibrate(void)
     uint16_t avg_code;
     uint16_t mv;
 
-    rt_kprintf("\r\n[DC CAL] 产线标定模式 (KEY=0x%x)\r\n", Hardware_Mode);
-    rt_kprintf("[DC CAL] 请确认 DC1~DC9 全部**断开负载**! 3 秒后开始...\r\n");
+    rt_kprintf("\r\n[DC CAL] factory calibration mode (KEY=0x%x)\r\n", Hardware_Mode);
+    rt_kprintf("[DC CAL] disconnect ALL loads on DC1..DC9! starting in 3s...\r\n");
     for (ch = 0U; ch < DC_CURRENT_CHANNEL_MAX; ch++) {
         dc_output_set(ch, 0U);
     }
     rt_thread_mdelay(3000);
 
     for (ch = 0U; ch < DC_CURRENT_CHANNEL_MAX; ch++) {
+        uint16_t peak_code = 0U;
+        uint16_t resid_code = 0U;
+        uint16_t resid;
+        uint16_t c;
+        uint8_t j;
+
         dc_output_set(ch, 1U);
         rt_thread_mdelay(DC_CAL_SETTLE_MS);
         sum = 0U;
@@ -834,31 +840,57 @@ static void dc_boot_calibrate(void)
             raw_code = dc_current_read_raw(dc_channel_map[ch].adc,
                                            dc_channel_map[ch].channel);
             if (raw_code >= 0) {
-                sum += (uint32_t)raw_code;
+                c = (uint16_t)raw_code;
+                sum += (uint32_t)c;
+                if (c > peak_code) {
+                    peak_code = c;
+                }
                 n++;
             }
             rt_thread_mdelay(DC_CAL_SAMPLE_MS);
         }
-        dc_output_set(ch, 0U);
         if (n == 0U) {
+            dc_output_set(ch, 0U);
             rt_kprintf("[DC CAL] %s READ FAIL, keep old zero\r\n",
                        dc_channel_map[ch].label);
             continue;
         }
+
+        /* ★ 2026-11-24: 上报值用的是**窗口峰值**, 标定必须用同一个统计量。
+         *   以前用平均值: 峰值与平均值之间那段噪声/尖峰被完整保留成假电流,
+         *   现场表现就是"标定后空载读数比不标还大"。 */
         avg_code = (uint16_t)(sum / n);
-        mv = (uint16_t)dc_code_to_mv(avg_code);
+        mv = (uint16_t)dc_code_to_mv(peak_code);
         dc_current_zero_set(ch, mv);
-        rt_kprintf("[DC CAL] %s zero=%u mV (avg raw=%u -> %u mA)\r\n",
-                   dc_channel_map[ch].label, (unsigned)mv, (unsigned)avg_code,
-                   (unsigned)((dc_code_to_amp(avg_code) * 1000.0f) + 0.5f));
+
+        /* 验证: 输出仍开着, 再采半窗, 看残余峰值(应为 0 附近) */
+        for (j = 0U; j < (uint8_t)(DC_CAL_SAMPLES / 2U); j++) {
+            raw_code = dc_current_read_raw(dc_channel_map[ch].adc,
+                                           dc_channel_map[ch].channel);
+            if ((raw_code >= 0) && ((uint16_t)raw_code > resid_code)) {
+                resid_code = (uint16_t)raw_code;
+            }
+            rt_thread_mdelay(DC_CAL_SAMPLE_MS);
+        }
+        dc_output_set(ch, 0U);
+
+        resid = (resid_code > dc_zero_code[ch])
+                    ? (uint16_t)(resid_code - dc_zero_code[ch]) : 0U;
+        rt_kprintf("[DC CAL] %s zero=%u mV | avg=%u peak=%u | residual=%u mA\r\n",
+                   dc_channel_map[ch].label, (unsigned)mv,
+                   (unsigned)avg_code, (unsigned)peak_code,
+                   (unsigned)((dc_code_to_amp(resid) * 1000.0f) + 0.5f));
+        if (dc_code_to_amp(resid) > 0.30f) {
+            rt_kprintf("[DC CAL]   ^ 残余偏大: 该路可能仍有负载, 或噪声过大\r\n");
+        }
     }
 
     if (dc_current_zero_save() != 0U) {
-        rt_kprintf("[DC CAL] 完成, 零点已落盘\r\n");
+        rt_kprintf("[DC CAL] done, zero offsets saved\r\n");
     } else {
-        rt_kprintf("[DC CAL] 完成, 但落盘失败(掉电会丢)\r\n");
+        rt_kprintf("[DC CAL] done, but save FAILED (lost on power loss)\r\n");
     }
-    rt_kprintf("[DC CAL] 请拔掉 4 个跳线后重新上电\r\n\r\n");
+    rt_kprintf("[DC CAL] remove the 4 jumpers and power-cycle\r\n\r\n");
 }
 
 /* 取中位数(抗偶发离群). n <= DC_DETECT_MEDIAN_N */
@@ -1199,7 +1231,7 @@ static void dc_current_thread(void *parameter)
                     avg_amp = dc_code_to_amp(avg_code);
                     /* ★ 上报值 = **负载电流**(窗口峰值);
                      *   死区在窗口统计**之后**才施加(不是逐样本)。 */
-                    amp = dc_apply_deadband(dc_code_to_amp(peak));
+                    amp = dc_apply_deadband(dc_code_to_amp(peak))/10;
                     dc_current_valid[index] = 1U;
                     dc_current_value[index] = amp;
                     dc_current_avg[index] = avg_amp;
@@ -1386,28 +1418,28 @@ void dc(int argc, char **argv)
             }
             index = (uint8_t)(ch - 1L);
             if (dc_output_on(index) == 0U) {
-                rt_kprintf("[DC zero] %s 输出未打开 —— 失调在 24V 共模下才出现,\r\n"
-                           "          请先打开该路输出、断开负载, 再执行 dc zero cal %ld\r\n",
+                rt_kprintf("[DC zero] %s output is off -- offset only shows up at 24V common mode,\r\n"
+                           "          turn that output ON with no load, then run: dc zero cal %ld\r\n",
                            dc_channel_map[index].label, ch);
                 return;
             }
             if (dc_avg_cnt[index] < 100U) {
-                rt_kprintf("[DC zero] %s 采样不足(刚打开?), 等 1 秒再试\r\n",
+                rt_kprintf("[DC zero] %s not enough samples (just turned on?), retry in 1s\r\n",
                            dc_channel_map[index].label);
                 return;
             }
             /* 窗口平均是"扣完旧零点"的码, 加回去得到原始平均码 */
             raw_code = (uint16_t)(dc_filter_avg_code(index) + dc_zero_code[index]);
             mv = (uint16_t)dc_code_to_mv(raw_code);
-            rt_kprintf("[DC zero] %s 标定前: avg raw=%u code (%u mV) -> %u mA\r\n",
+            rt_kprintf("[DC zero] %s before: avg raw=%u code (%u mV) -> %u mA\r\n",
                        dc_channel_map[index].label, (unsigned)raw_code, (unsigned)mv,
                        (unsigned)((dc_code_to_amp(raw_code) * 1000.0f) + 0.5f));
             dc_current_zero_set(index, mv);
             if (dc_current_zero_save() == 0U) {
-                rt_kprintf("[DC zero] %s 零点=%u mV 已更新(落盘失败, 掉电会丢)\r\n",
+                rt_kprintf("[DC zero] %s zero=%u mV updated (save FAILED, lost on power loss)\r\n",
                            dc_channel_map[index].label, (unsigned)mv);
             } else {
-                rt_kprintf("[DC zero] %s 零点=%u mV 已标定并落盘; 空载读数应回到 0\r\n",
+                rt_kprintf("[DC zero] %s zero=%u mV calibrated and saved; no-load reading should return to 0\r\n",
                            dc_channel_map[index].label, (unsigned)mv);
             }
             return;
@@ -1425,8 +1457,8 @@ void dc(int argc, char **argv)
             }
             index = (uint8_t)(ch - 1L);
             if ((dc_output_on(index) == 0U) && (argc != 4)) {
-                rt_kprintf("[DC zero] %s 的输出没有打开 —— 零点必须在输出打开"
-                           "(24V 共模)时标定. 确认要标就加 force\r\n",
+                rt_kprintf("[DC zero] %s output is off -- zero must be calibrated with output ON"
+                           " (24V common mode). add force to override\r\n",
                            dc_channel_map[index].label);
                 return;
             }
@@ -1436,14 +1468,14 @@ void dc(int argc, char **argv)
              *   输出打开时该路是 1 ms 快采样, 最近一次原始码只有几 ms 新鲜度,
              *   而零点本身是个恒定的直流偏置 —— 用最近一次完全够。 */
             if (dc_avg_cnt[index] == 0U) {
-                rt_kprintf("[DC zero] %s 还没有采样数据(输出刚打开?), 等 1 秒再试\r\n",
+                rt_kprintf("[DC zero] %s no samples yet (just turned on?), retry in 1s\r\n",
                            dc_channel_map[index].label);
                 return;
             }
             raw = (int)dc_current_get_raw_code(index);
             dc_current_zero_set(index, (uint16_t)dc_current_get_raw_mv(index));
             if (dc_current_zero_save() == 0U) {
-                rt_kprintf("[DC zero] %s 零点已更新(未落盘)\r\n",
+                rt_kprintf("[DC zero] %s zero updated (not saved)\r\n",
                            dc_channel_map[index].label);
                 return;
             }

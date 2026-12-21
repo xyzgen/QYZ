@@ -49,8 +49,10 @@ extern "C" {
 #define ALIOT_STORE_NOT_FOUND         0xFFFFFFFFUL
 /* 每槽额外开销: 4 字节 CRC */
 #define ALIOT_STORE_SLOT_OVERHEAD     4U
-/* 单条记录上限(写完读回校验用的缓冲), struct Aliot_data 当前 192 字节 */
-#define ALIOT_STORE_MAX_RECORD_SIZE   512U
+/* 单条记录上限(写完读回校验用的缓冲).
+ * ★ 必须 >= sizeof(struct Aliot_data), 否则 aliot_store_verify_slot 会**越界写**;
+ *   当前 704 = 192(策略) + 512(设备配置 blob), 以后 blob 再变大这里要一起改。 */
+#define ALIOT_STORE_MAX_RECORD_SIZE   1024U
 /* 12bit 分钟字段的合法上限: 一天 1440 分钟(00:00 ~ 23:59) */
 #define ALIOT_STORE_MINUTE_MAX        SCHED_MINUTE_MAX
 /* days_mask 合法上限: Week[8] 只用 bit0-6, bit7 永远匹配不上任何一天 */

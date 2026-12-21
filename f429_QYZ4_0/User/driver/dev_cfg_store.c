@@ -26,6 +26,11 @@
 #include "aiot_mqtt_data.h"
 #include "RinsePump.h"		/* g_action_lock: 动作执行中不许改接线 */
 
+/* 回读缓冲: 只装"与默认不同"的项, 一般几十字节.
+ * 1280 = 最坏情况(78 项全定制)再把每个引号转义后的量, 留一点余量;
+ * 真装不下时 dev_cfg_build_json 返回 -1, 回一条 truncated 让 App 知道要分批读。 */
+#define DEV_CFG_READ_MAX  1280U
+
 #define DBG_TAG "dev.cfg"
 #define DBG_LVL DBG_INFO
 #include <rtdbg.h>
@@ -43,6 +48,8 @@ static uint8_t s_cfg_inited = 0U;
 /* 落盘用的临时区: 448 字节, 不放在线程栈上(解析线程栈只有 4 KB) */
 static struct Aliot_data s_cfg_persist;
 static uint8_t s_cfg_persist_busy = 0U;
+
+static int dev_cfg_reset(void);		/* 定义在下面, 回读/命令都会用到 */
 
 static void dev_cfg_publish(const struct Dev_cfg *cfg)
 {
@@ -74,13 +81,7 @@ const struct Dev_cfg *dev_cfg(void)
 	return &s_cfg_slot[s_cfg_index];
 }
 
-const char *dev_cfg_profile_name(uint8_t profile)
-{
-	const struct Dev_cfg_item *item = dev_cfg_find_item("profile");
-	const char *name = dev_cfg_item_name(item, (uint32_t)profile);
 
-	return (name != 0) ? name : "unknown";
-}
 
 /* ==========================================================================
  * Flash 存取
@@ -154,6 +155,7 @@ struct dev_cfg_report {
 	uint16_t changed;		/* 值真的变了的项 */
 	uint16_t clamped;		/* 超出范围被钳位的项 */
 	uint16_t rejected;		/* 不认识/被拒绝的项 */
+	uint16_t fixed;			/* 交叉校验修正的项(如两个角色抢同一个 DC 口, 后者被置 0) */
 	char     first_error[40];
 };
 
@@ -163,6 +165,7 @@ static void dev_cfg_report_error(struct dev_cfg_report *rep, const char *key, co
 		return;
 	}
 	rep->rejected++;
+	rt_kprintf("[CFG]   %s -> rejected: %s\r\n", key, why);
 	if (rep->first_error[0] == '\0') {
 		snprintf(rep->first_error, sizeof(rep->first_error), "%s:%s", key, why);
 	}
@@ -208,6 +211,7 @@ static void dev_cfg_apply_one(const char *path, cJSON *leaf, struct Dev_cfg *can
 	const struct Dev_cfg_item *item;
 	uint32_t value;
 	uint32_t before;
+	uint32_t after;
 	uint32_t wanted;
 	int clamp_flag;
 
@@ -232,13 +236,36 @@ static void dev_cfg_apply_one(const char *path, cJSON *leaf, struct Dev_cfg *can
 	before = dev_cfg_item_get(cand, item);
 	wanted = value;
 	(void)dev_cfg_item_set(cand, item, value);
-	if (dev_cfg_item_get(cand, item) != wanted) {
+	after = dev_cfg_item_get(cand, item);
+	if (after != wanted) {
 		rep->clamped++;		/* 送进来的和真正生效的不一样 = 被钳过 */
 	}
-	if (dev_cfg_item_get(cand, item) != before) {
+	if (after != before) {
 		rep->changed++;
 	}
 	rep->applied++;
+
+	/* ★ 逐项打印(2026-11-24 现场反馈加的): 只有一句
+	 *   "[CFG] apply: ok=2 chg=0 ..." 时, 现场根本看不出"到底哪两个键、值是多少、
+	 *   为什么没变". 这里每个出现过的键都打一行, 三种情况分开:
+	 *     变了     -> key: 旧 -> 新
+	 *     被钳位   -> key: 旧 -> 生效值 (clamped from 请求值)
+	 *     没变     -> key = 值 (unchanged)   ← chg=0 的原因就在这
+	 *   profile 打名字(fresh_embedded/...), 打数字没法看。 */
+	if (item->id == 0x0001U) {
+		rt_kprintf("[CFG]   profile: %s -> %s%s\r\n",
+				   dev_cfg_profile_name((uint8_t)before),
+				   dev_cfg_profile_name((uint8_t)after),
+				   (after == before) ? "  (unchanged)" : "");
+	} else if (after != wanted) {
+		rt_kprintf("[CFG]   %s: %lu -> %lu  (clamped from %lu)\r\n",
+				   path, (unsigned long)before, (unsigned long)after, (unsigned long)wanted);
+	} else if (after != before) {
+		rt_kprintf("[CFG]   %s: %lu -> %lu\r\n",
+				   path, (unsigned long)before, (unsigned long)after);
+	} else {
+		rt_kprintf("[CFG]   %s = %lu  (unchanged)\r\n", path, (unsigned long)after);
+	}
 }
 
 /* 递归展开 JSON. 支持任意层级(最多 3 层), 叶子按 "组.键" 匹配配置项,
@@ -314,17 +341,50 @@ static uint8_t dev_cfg_payload_touches_hardware(cJSON *obj, uint8_t depth)
 /* 组装回执. 用**字符串**属性而不是结构体属性:
  * 阿里云物模型里结构体属性的每个子字段都要先建好, 否则整条上报被拒(5092);
  * 一个 string 属性最省事, 云端建一个 `DeviceConfig`(string, 读写) 即可。 */
+#define DEV_CFG_ACK_MAX 1400U    /* 状态串 + 生效配置(转义后) */
+#define DEV_CFG_ACK_BODY  900U     /* 配置 JSON 原样缓冲 */
+
 static void dev_cfg_ack(const struct Dev_cfg *cfg, const struct dev_cfg_report *rep,
 						const char *status, char *buf, uint16_t len)
 {
 	const char *err = (rep->first_error[0] != '\0') ? rep->first_error : "-";
+	static char body[DEV_CFG_ACK_BODY];
+	int n, m;
+	uint16_t pos, i;
 
-	snprintf(buf, len, "{\"DeviceConfig\":\"%s rev=%u ok=%u chg=%u rej=%u clamp=%u err=%s\"}",
-			 status, (unsigned)cfg->rev, (unsigned)rep->applied, (unsigned)rep->changed,
-			 (unsigned)rep->rejected, (unsigned)rep->clamped, err);
+	/* 状态串: 保留 rev/ok/chg/... 便于排错, 末尾**拼上当前生效配置**,
+	 * 这样云端 DeviceConfig 的值既是回执也是配置(一处即可看到结果)。 */
+	n = snprintf(buf, len, "{\"DeviceConfig\":\"%s rev=%u ok=%u chg=%u rej=%u clamp=%u fix=%u err=%s",
+				 status, (unsigned)cfg->rev, (unsigned)rep->applied, (unsigned)rep->changed,
+				 (unsigned)rep->rejected, (unsigned)rep->clamped, (unsigned)rep->fixed, err);
+	if (n < 0) {
+		return;
+	}
+	pos = ((uint16_t)n < len) ? (uint16_t)n : (uint16_t)(len - 1U);
+
+	m = dev_cfg_build_json(cfg, body, (uint16_t)sizeof(body));
+	if ((m > 0) && ((uint32_t)pos + 3U + (uint32_t)m < (uint32_t)len)) {
+		buf[pos++] = ' ';
+		buf[pos++] = '|';
+		buf[pos++] = ' ';
+		for (i = 0U; i < (uint16_t)m; i++) {
+			if (body[i] == '\"') {
+				buf[pos++] = '\\';
+			}
+			buf[pos++] = body[i];
+		}
+		buf[pos++] = '\"';
+		buf[pos++] = '}';
+		buf[pos] = '\0';
+		return;
+	}
+	if ((uint32_t)pos + 2U < (uint32_t)len) {
+		buf[pos++] = '\"';
+		buf[pos++] = '}';
+		buf[pos] = '\0';
+	}
 }
 
-#define DEV_CFG_ACK_MAX 160U
 
 /* 核心: 解析 -> 候选 -> 校验 -> 落盘 -> 生效 -> 回执.
  * 返回 0 = 已生效(或值本来就没变), <0 = 失败(一个字节都没改). */
@@ -333,8 +393,7 @@ static int dev_cfg_apply_object(cJSON *obj, uint8_t local)
 	struct Dev_cfg cand;
 	struct dev_cfg_report rep;
 	const struct Dev_cfg *cur = dev_cfg();
-	char ack[DEV_CFG_ACK_MAX];
-	uint16_t fixed;
+	static char ack[DEV_CFG_ACK_MAX];
 
 	memset(&rep, 0, sizeof(rep));
 	cand = *cur;
@@ -362,9 +421,9 @@ static int dev_cfg_apply_object(cJSON *obj, uint8_t local)
 		return -1;
 	}
 
-	fixed = dev_cfg_sanitize(&cand);
-	if (fixed != 0U) {
-		rt_kprintf("[CFG] sanitized %u cross-field problem(s)\r\n", (unsigned)fixed);
+	rep.fixed = dev_cfg_sanitize(&cand);
+	if (rep.fixed != 0U) {
+		rt_kprintf("[CFG] sanitized %u cross-field problem(s)\r\n", (unsigned)rep.fixed);
 	}
 
 	/* 单机型固件不允许把机型切到另一个分支: 那些状态机根本没编进来,
@@ -382,12 +441,13 @@ static int dev_cfg_apply_object(cJSON *obj, uint8_t local)
 		return -1;
 	}
 
-	rt_kprintf("[CFG] apply: ok=%u chg=%u rej=%u clamp=%u fixed=%u\r\n",
+	rt_kprintf("[CFG] apply: ok=%u chg=%u rej=%u clamp=%u fix=%u\r\n",
 			   (unsigned)rep.applied, (unsigned)rep.changed, (unsigned)rep.rejected,
-			   (unsigned)rep.clamped, (unsigned)fixed);
+			   (unsigned)rep.clamped, (unsigned)rep.fixed);
 
-	if ((rep.changed == 0U) && (fixed == 0U)) {
+	if ((rep.changed == 0U) && (rep.fixed == 0U)) {
 		/* 值没变: 不写 Flash(省一次擦除周期), 但仍回执告诉云端"已经是这个值" */
+		rt_kprintf("[CFG] nothing changed -> no flash write (all values already match)\r\n");
 		dev_cfg_ack(cur, &rep, "ok", ack, (uint16_t)sizeof(ack));
 		if (cur->ack_enable != 0U) {
 			Aliyun_Property_Reported(ack);
@@ -406,12 +466,12 @@ static int dev_cfg_apply_object(cJSON *obj, uint8_t local)
 	dev_cfg_publish(&cand);
 	rt_kprintf("[CFG] applied: rev=%u profile=%s dc[w=%u f=%u s=%u b=%u r=%u bw=%u]\r\n",
 			   (unsigned)cand.rev, dev_cfg_profile_name(cand.profile),
-			   (unsigned)cand.dc_map[DEV_DC_ROLE_WASH_PUMP],
-			   (unsigned)cand.dc_map[DEV_DC_ROLE_FILTER_VALVE],
-			   (unsigned)cand.dc_map[DEV_DC_ROLE_SEWAGE_PUMP],
+			   (unsigned)cand.dc_map[DEV_DC_ROLE_RINSE_PUMP],
+			   (unsigned)cand.dc_map[DEV_DC_ROLE_DRAINAGE_VALVE],
+			   (unsigned)cand.dc_map[DEV_DC_ROLE_DRAINAGE_PUMP],
 			   (unsigned)cand.dc_map[DEV_DC_ROLE_BACKWATER_VALVE],
 			   (unsigned)cand.dc_map[DEV_DC_ROLE_REFILL_VALVE],
-			   (unsigned)cand.dc_map[DEV_DC_ROLE_BACKWASH_VALVE]);
+			   (unsigned)cand.dc_map[DEV_DC_ROLE_FORCE_VALVE]);
 
 	dev_cfg_ack(&cand, &rep, "ok", ack, (uint16_t)sizeof(ack));
 	if (cand.ack_enable != 0U) {
@@ -420,16 +480,57 @@ static int dev_cfg_apply_object(cJSON *obj, uint8_t local)
 	return 0;
 }
 
+/* 回读: 把"这台机器被改过什么"回给 App.
+ *   {"DeviceConfig":{"read":1}}   -> {"DeviceConfig":"{\"rev\":..,\"profile\":..,\"custom\":{..}}"}
+ * 注意外层仍然是 string 属性, 里面才是 JSON: 这样云端只需要建一个 string 属性,
+ * 不用把 70 多个配置项逐个建成物模型字段。 */
+/* 联网后主动上报一次当前配置; {"read":1} 也复用它(格式完全一致) */
+void dev_cfg_report_now(void)
+{
+	const struct Dev_cfg *cfg = dev_cfg();
+	/* 静态缓冲: 1.5 KB 放在解析线程(4 KB 栈)上太奢侈, 而且这条路径只有
+	 * 解析线程和 shell 会走, 不存在并发。 */
+	static char body[DEV_CFG_READ_MAX];
+	static char payload[DEV_CFG_READ_MAX + 32U];
+	int len;
+
+	len = dev_cfg_build_json(cfg, body, (uint16_t)sizeof(body));
+	if (len < 0) {
+		rt_kprintf("[CFG] read: %u custom item(s), too many to fit the reply buffer\r\n",
+				   (unsigned)dev_cfg_custom_count(cfg));
+		/* 截断也要回一个, 否则 App 一直转圈 */
+		snprintf(payload, sizeof(payload),
+				 "{\"DeviceConfig\":\"truncated rev=%u custom=%u\"}",
+				 (unsigned)cfg->rev, (unsigned)dev_cfg_custom_count(cfg));
+		Aliyun_Property_Reported(payload);
+		return;
+	}
+	/* 内层 JSON 里的双引号要转义才能塞进 JSON 字符串 */
+	{
+		uint16_t i;
+		uint16_t out = 0U;
+
+		out = (uint16_t)snprintf(payload, sizeof(payload), "{\"DeviceConfig\":\"");
+		for (i = 0U; (i < (uint16_t)len) && ((out + 3U) < (uint16_t)sizeof(payload)); i++) {
+			if (body[i] == '"') {
+				payload[out++] = '\\';
+			}
+			payload[out++] = body[i];
+		}
+		snprintf(payload + out, sizeof(payload) - out, "\"}");
+	}
+	rt_kprintf("[CFG] report: %d bytes\r\n", len);
+	Aliyun_Property_Reported(payload);
+}
+
 int dev_cfg_handle_property(struct cJSON *value, uint8_t local)
 {
 	cJSON *inner = 0;
+	cJSON *op;
 	int result;
 
 	if (value == 0) {
 		return -1;
-	}
-	if (cJSON_IsObject(value)) {
-		return dev_cfg_apply_object(value, local);
 	}
 	if (cJSON_IsString(value) && (value->valuestring != 0)) {
 		/* 云端把 DeviceConfig 定义成 string 时, 里面装的是 JSON 文本 */
@@ -438,12 +539,26 @@ int dev_cfg_handle_property(struct cJSON *value, uint8_t local)
 			rt_kprintf("[CFG] payload is a string but not valid JSON\r\n");
 			return -1;
 		}
-		result = dev_cfg_apply_object(inner, local);
+		result = dev_cfg_handle_property(inner, local);
 		cJSON_Delete(inner);
 		return result;
 	}
-	rt_kprintf("[CFG] payload must be an object or a JSON string\r\n");
-	return -1;
+	if (!cJSON_IsObject(value)) {
+		rt_kprintf("[CFG] payload must be an object or a JSON string\r\n");
+		return -1;
+	}
+
+	/* 三个"命令"型请求, 不是配置项 */
+	op = cJSON_GetObjectItem(value, "read");
+	if ((op != 0) && cJSON_IsNumber(op) && (op->valueint != 0)) {
+		dev_cfg_report_now();
+		return 0;
+	}
+	op = cJSON_GetObjectItem(value, "reset");
+	if ((op != 0) && cJSON_IsNumber(op) && (op->valueint != 0)) {
+		return dev_cfg_reset();
+	}
+	return dev_cfg_apply_object(value, local);
 }
 
 /* ==========================================================================
@@ -475,21 +590,30 @@ int dev_cfg_build_json(const struct Dev_cfg *cfg, char *buf, uint16_t len)
 {
 	uint16_t used = 0U;
 	uint16_t i;
-	uint16_t written;
+	int w;
+	char cur[8] = "";			/* 当前打开的组名("" = 顶层) */
+	uint8_t group_open = 0U;
+	uint8_t first_in_group = 1U;
+	uint8_t has_any = 0U;
 
 	if ((cfg == 0) || (buf == 0) || (len < 4U)) {
 		return -1;
 	}
-	written = (uint16_t)snprintf(buf, len, "{\"rev\":%u,\"profile\":\"%s\",\"custom\":{",
-								 (unsigned)cfg->rev, dev_cfg_profile_name(cfg->profile));
-	if (written >= len) {
+	w = snprintf(buf, len, "{\"rev\":%u,\"profile\":\"%s\",\"custom\":{",
+				 (unsigned)cfg->rev, dev_cfg_profile_name(cfg->profile));
+	if ((w < 0) || ((uint16_t)w >= len)) {
 		return -1;
 	}
-	used = written;
+	used = (uint16_t)w;
 
+	/* 按 "组.键" 分组输出: custom.io / custom.sensor / custom.times ...,
+	 * 和下发的格式一致, 也更好读。表里没有点的键(ack_enable/feat_mask)平铺。 */
 	for (i = 0U; i < dev_cfg_item_count; i++) {
 		const struct Dev_cfg_item *item = &dev_cfg_items[i];
 		uint32_t value;
+		const char *dot;
+		const char *leaf;
+		char grp[8];
 
 		if ((item->flags & DEV_CFG_F_READONLY) != 0U) {
 			continue;
@@ -498,19 +622,73 @@ int dev_cfg_build_json(const struct Dev_cfg *cfg, char *buf, uint16_t len)
 		if (value == dev_cfg_default_of(item)) {
 			continue;
 		}
-		written = (uint16_t)snprintf(buf + used, (size_t)(len - used), "%s\"%s\":%u",
-									 (used > 0U && buf[used - 1U] != '{') ? "," : "",
-									 item->key, (unsigned)value);
-		if ((uint16_t)(used + written) >= len) {
+
+		dot = strchr(item->key, '.');
+		if (dot != 0) {
+			uint16_t glen = (uint16_t)(dot - item->key);
+			if (glen >= sizeof(grp)) {
+				glen = (uint16_t)(sizeof(grp) - 1U);
+			}
+			memcpy(grp, item->key, glen);
+			grp[glen] = '\0';
+			leaf = dot + 1;
+		} else {
+			grp[0] = '\0';
+			leaf = item->key;
+		}
+
+		if (strcmp(grp, cur) != 0) {
+			if (group_open != 0U) {
+				w = snprintf(buf + used, (size_t)(len - used), "}");
+				if ((w < 0) || ((uint16_t)(used + w) >= len)) {
+					return -1;
+				}
+				used = (uint16_t)(used + w);
+				group_open = 0U;
+			}
+			if (grp[0] != '\0') {
+				w = snprintf(buf + used, (size_t)(len - used), "%s\"%s\":{",
+							 (has_any != 0U) ? "," : "", grp);
+				if ((w < 0) || ((uint16_t)(used + w) >= len)) {
+					return -1;
+				}
+				used = (uint16_t)(used + w);
+				group_open = 1U;
+			} else if (has_any != 0U) {
+				w = snprintf(buf + used, (size_t)(len - used), ",");
+				if ((w < 0) || ((uint16_t)(used + w) >= len)) {
+					return -1;
+				}
+				used = (uint16_t)(used + w);
+			}
+			(void)strncpy(cur, grp, sizeof(cur) - 1U);
+			cur[sizeof(cur) - 1U] = '\0';
+			first_in_group = 1U;
+			has_any = 1U;
+		}
+
+		w = snprintf(buf + used, (size_t)(len - used), "%s\"%s\":%u",
+					 (first_in_group != 0U) ? "" : ",", leaf, (unsigned)value);
+		if ((w < 0) || ((uint16_t)(used + w) >= len)) {
 			return -1;
 		}
-		used = (uint16_t)(used + written);
+		used = (uint16_t)(used + w);
+		first_in_group = 0U;
+		has_any = 1U;		/* 关键: 顶层(无点)键也要算"已有内容", 否则下个组会少一个逗号 */
 	}
-	written = (uint16_t)snprintf(buf + used, (size_t)(len - used), "}}");
-	if ((uint16_t)(used + written) >= len) {
+
+	if (group_open != 0U) {
+		w = snprintf(buf + used, (size_t)(len - used), "}");
+		if ((w < 0) || ((uint16_t)(used + w) >= len)) {
+			return -1;
+		}
+		used = (uint16_t)(used + w);
+	}
+	w = snprintf(buf + used, (size_t)(len - used), "}}");
+	if ((w < 0) || ((uint16_t)(used + w) >= len)) {
 		return -1;
 	}
-	return (int)(used + written);
+	return (int)(used + (uint16_t)w);
 }
 
 /* ==========================================================================
@@ -532,21 +710,26 @@ static void cfg_print_status(void)
 	rt_kprintf("custom  : %u item(s) differ from default\r\n",
 			   (unsigned)dev_cfg_custom_count(cfg));
 	rt_kprintf("feat    : 0x%04X\r\n", (unsigned)cfg->feat_mask);
-	rt_kprintf("dc map  : wash=%u filter=%u sewage=%u backwater=%u refill=%u backwash=%u aux1=%u aux2=%u germ=%u\r\n",
-			   (unsigned)cfg->dc_map[DEV_DC_ROLE_WASH_PUMP],
-			   (unsigned)cfg->dc_map[DEV_DC_ROLE_FILTER_VALVE],
-			   (unsigned)cfg->dc_map[DEV_DC_ROLE_SEWAGE_PUMP],
+	rt_kprintf("dc map  : wash=%u filter=%u sewage=%u backwater=%u refill=%u backwash=%u temp6=%u temp5=%u germ=%u\r\n",
+			   (unsigned)cfg->dc_map[DEV_DC_ROLE_RINSE_PUMP],
+			   (unsigned)cfg->dc_map[DEV_DC_ROLE_DRAINAGE_VALVE],
+			   (unsigned)cfg->dc_map[DEV_DC_ROLE_DRAINAGE_PUMP],
 			   (unsigned)cfg->dc_map[DEV_DC_ROLE_BACKWATER_VALVE],
 			   (unsigned)cfg->dc_map[DEV_DC_ROLE_REFILL_VALVE],
-			   (unsigned)cfg->dc_map[DEV_DC_ROLE_BACKWASH_VALVE],
-			   (unsigned)cfg->dc_map[DEV_DC_ROLE_AUX1],
-			   (unsigned)cfg->dc_map[DEV_DC_ROLE_AUX2],
+			   (unsigned)cfg->dc_map[DEV_DC_ROLE_FORCE_VALVE],
+			   (unsigned)cfg->dc_map[DEV_DC_ROLE_TEMP6],
+			   (unsigned)cfg->dc_map[DEV_DC_ROLE_TEMP5],
 			   (unsigned)cfg->dc_map[DEV_DC_ROLE_GERMICIDAL]);
-	rt_kprintf("sensors : pump_bay=CGQ%u filter=CGQ%u sediment=CGQ%u invert_mask=0x%02X\r\n",
-			   (unsigned)cfg->cgq_map[DEV_CGQ_ROLE_PUMP_BAY],
+	rt_kprintf("sensors : clean=CGQ%u filter=CGQ%u sediment=CGQ%u salt=CGQ%u invert=0x%02X\r\n",
+			   (unsigned)cfg->cgq_map[DEV_CGQ_ROLE_CLEAN_WATER],
 			   (unsigned)cfg->cgq_map[DEV_CGQ_ROLE_FILTER],
 			   (unsigned)cfg->cgq_map[DEV_CGQ_ROLE_SEDIMENT],
+			   (unsigned)cfg->cgq_map[DEV_CGQ_ROLE_SALT_TANK],
 			   (unsigned)cfg->cgq_inv_mask);
+	rt_kprintf("runtime : aging_pump=%u aging_refill=%u aging_of_water=%u smart_force=%u WorkMode=%u\r\n",
+			   (unsigned)aliot_data.aging_pump, (unsigned)aliot_data.aging_refill,
+			   (unsigned)aliot_data.aging_of_water, (unsigned)aliot_data.smart_force,
+			   (unsigned)aliot_data.WorkMode);
 	rt_kprintf("times   : rinse=%us backwash_int=%us sewage_wait=%us tail_m=%us tail_a=%us\r\n",
 			   (unsigned)cfg->rinse_pump_sec, (unsigned)cfg->backwash_interval_sec,
 			   (unsigned)cfg->backwash_sewage_wait_sec,

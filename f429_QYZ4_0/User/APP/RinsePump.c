@@ -36,7 +36,6 @@
  * 一直开着(只有 CGQ1 恢复才关), 存在溢水风险。到点强制关阀并上报。 */
 #define REFILL_MAX_RUN_SEC                    (RC()->refill_max_run_sec)
 
-#define CUBE_REFILL_MAX_RUN_SEC               (RC()->refill_max_run_sec)        /* 魔方单次补水最长时间 */
 #define CUBE_AUTO_RINSE_MAX_RUN_SEC           (RC()->auto_rinse_max_sec)        /* 魔方自动冲洗最大总时长 */
 #define CUBE_MANUAL_RINSE_MAX_RUN_SEC         (RC()->manual_rinse_max_sec)      /* 魔方手动冲洗最大总时长 */
 
@@ -44,11 +43,9 @@
  *                    自动反冲洗参数（仅分支A使用）
  * ========================================================================== */
 #define AUTO_BACKWASH_SEWAGE_WAIT             (RC()->backwash_sewage_wait_sec)   /* 排污泵启动等待（秒） */
-#define AUTO_BACKWASH_PUMP_RUN                (RC()->rinse_pump_sec)            /* 反冲洗泵运行时间（秒） */
+/* 动作收尾: 关阀/恢复循环泵前的稳定等待(秒). 以下两个别名保持老代码可读性 */
 #define AUTO_BACKWASH_CLOSE_WAIT              (RC()->backwash_valve_close_wait_sec)
 #define AUTO_BACKWASH_RESTART_WAIT            (RC()->backwash_valve_close_wait_sec)
-#define AUTO_BACKWASH_SEWAGE_CLOSE_WAIT       (RC()->backwash_valve_close_wait_sec)
-#define AUTO_Filter_Valve_CLOSE_WAIT          (RC()->backwash_valve_close_wait_sec)
 
 /**
  * @brief 排污泵 -> 冲洗泵 的间隔(秒)
@@ -73,13 +70,99 @@ static uint32_t get_rinse_timeout(void)
     uint32_t one    = aliot_data.Rinse.One_Rinse_Time;
     uint32_t rinse  = aliot_data.Rinse.Rinse_Time;
 
-    if (one >= 10 && one <= 3600) {
+    if (one >= 10 && one <= dev_cfg()->rinse_time_max_sec) {
         return one;
     }
-    if (rinse >= 10 && rinse <= 3600) {
+    if (rinse >= 10 && rinse <= dev_cfg()->rinse_time_max_sec) {
         return rinse;
     }
-    return AUTO_RINSE_DURATION_DEFAULT;
+    /* 兜底值也要受上限约束(配置的 rinse_pump_sec 可能比 rinse_time_max_sec 大) */
+    {
+        uint32_t def = AUTO_RINSE_DURATION_DEFAULT;
+        uint32_t max = dev_cfg()->rinse_time_max_sec;
+
+        return (def > max) ? max : def;
+    }
+}
+
+/* 冲洗泵单次最长通电(2026-12): 这台缸一个口带两个 100W 泵, 只想给"冲洗泵这一路"设上限.
+ * 做法是在**时长源头**把结果钳到上限, 而不是在输出端加闸门 —— 闸门会和状态机打架
+ * (强制关断后状态机下一拍又写 1)。默认 0 = 不限, 其它机器零影响。 */
+static uint8_t  s_rinse_want = 0U;      /* 状态机"想开"冲洗泵 */
+static uint8_t  s_duty_on    = 0U;      /* 当前时隙是否通电 */
+static uint16_t s_duty_on_sec = 0U;
+static uint16_t s_duty_off_sec = 0U;
+
+/* 冲洗泵输出: 状态机只管"请求", 实际通断由间歇调度器决定(没配间歇就是直通) */
+static void rinse_out(uint8_t on)
+{
+    if (on == 0U) {
+        s_rinse_want = 0U;
+        s_duty_on = 0U;
+        s_duty_on_sec = 0U;
+        s_duty_off_sec = 0U;
+        io_dc_write(DEV_DC_ROLE_RINSE_PUMP, 0U);
+        return;
+    }
+    s_rinse_want = 1U;
+    s_duty_on = 1U;
+    s_duty_on_sec = 0U;
+    s_duty_off_sec = 0U;
+    io_dc_write(DEV_DC_ROLE_RINSE_PUMP, 1U);
+}
+
+/* 每秒调用一次: 配了 run/rest 就按"转 run 秒 -> 停 rest 秒"循环 */
+static void rinse_duty_tick(void)
+{
+    uint16_t run  = dev_cfg()->rinse_pump_run_sec;
+    uint16_t rest = dev_cfg()->rinse_pump_rest_sec;
+
+    if (s_rinse_want == 0U) {
+        return;
+    }
+    if ((run == 0U) || (rest == 0U)) {          /* 没配间歇: 一直通 */
+        if (s_duty_on == 0U) {
+            s_duty_on = 1U;
+            io_dc_write(DEV_DC_ROLE_RINSE_PUMP, 1U);
+        }
+        return;
+    }
+    if (s_duty_on != 0U) {
+        if (s_duty_on_sec < 0xFFFFU) { s_duty_on_sec++; }
+        if (s_duty_on_sec >= run) {
+            s_duty_on = 0U;
+            s_duty_off_sec = 0U;
+            io_dc_write(DEV_DC_ROLE_RINSE_PUMP, 0U);
+            rt_kprintf("[RINSE] duty: rest %us\r\n", (unsigned)rest);
+        }
+    } else {
+        if (s_duty_off_sec < 0xFFFFU) { s_duty_off_sec++; }
+        if (s_duty_off_sec >= rest) {
+            s_duty_on = 1U;
+            s_duty_on_sec = 0U;
+            io_dc_write(DEV_DC_ROLE_RINSE_PUMP, 1U);
+            rt_kprintf("[RINSE] duty: run %us\r\n", (unsigned)run);
+        }
+    }
+}
+
+/* 目标时长换算:
+ *   1) 先按 rinse_pump_max_on_sec 钳"有效泵水时长"(0=不限)
+ *   2) 配了间歇就把墙钟目标按占空比放大: 有效 30s @20/10 -> 墙钟 45s,
+ *      期间转 20 停 10, 累计泵水仍是 30s(方案 B: 效果不打折, 只是流程变长) */
+static uint32_t rinse_limit(uint32_t sec)
+{
+    uint32_t max_on = dev_cfg()->rinse_pump_max_on_sec;
+    uint32_t run    = dev_cfg()->rinse_pump_run_sec;
+    uint32_t rest   = dev_cfg()->rinse_pump_rest_sec;
+
+    if ((max_on != 0U) && (sec > max_on)) {
+        sec = max_on;
+    }
+    if ((run != 0U) && (rest != 0U)) {
+        sec = sec * (run + rest) / run;
+    }
+    return sec;
 }
 
 /* 过滤仓水位 = "按角色取传感器"(默认 CGQ2, 通道/取反可配) */
@@ -164,11 +247,11 @@ static void auto_refill_process()
 	 *   - 泵仓水位没接(cgq_map[pump_bay] = 0) -> 没有判据, 绝不能瞎补
 	 *     (否则"没接 = 一直缺水"会把补水阀开到溢水) */
 	if ((dev_cfg_feat(DEV_FEAT_AUTO_REFILL) == 0U)
-		|| (io_cgq_role_valid(DEV_CGQ_ROLE_PUMP_BAY) == 0U)) {
+		|| (io_cgq_role_valid(DEV_CGQ_ROLE_CLEAN_WATER) == 0U)) {
 		return;
 	}
 
-	if(SENSOR_PUMP_BAY == 1){
+	if(SENSOR_CLEAN_WATER == 1){
 		if(refill_low_timing == 0U){
 			cgq1_low_start_tick = now_tick;
 			refill_low_timing = 1U;
@@ -202,7 +285,7 @@ static void auto_refill_process()
 				(unsigned)REFILL_MAX_RUN_SEC);
 			return;
 		}
-		if(SENSOR_PUMP_BAY == 0 && refill_high_timing != 0U &&
+		if(SENSOR_CLEAN_WATER == 0 && refill_high_timing != 0U &&
 		   (now_tick - cgq1_high_start_tick) >=
 			(CGQ1_HIGH_CONFIRM_SEC * RT_TICK_PER_SECOND)){
 			high_elapsed = now_tick - cgq1_high_start_tick;
@@ -220,11 +303,11 @@ static void auto_refill_process()
 		return;
 	}
 
-	if(SENSOR_PUMP_BAY == 1 && refill_low_timing != 0U){
+	if(SENSOR_CLEAN_WATER == 1 && refill_low_timing != 0U){
 		low_elapsed = now_tick - cgq1_low_start_tick;
 	}
 
-	if(SENSOR_PUMP_BAY == 1 && refill_low_timing != 0U &&
+	if(SENSOR_CLEAN_WATER == 1 && refill_low_timing != 0U &&
 	   (now_tick - cgq1_low_start_tick) >=
 		(CGQ1_LOW_CONFIRM_SEC * RT_TICK_PER_SECOND)){
 		refill_state = 1U;
@@ -311,7 +394,7 @@ uint8_t start_flag = 0;
 		/* ========================================================================== */
 		/* ----- 自动反冲洗逻辑（仅分支A） ----- */
 		/* 硬件：主循环泵、回水电子球阀、高压反冲泵、杀菌灯、堵塞水位传感器(Filter_Sensor)、反冲洗电子球阀、排污泵、过滤仓高水位传感器 */
-		/* 当过滤仓传感器触发持续>30分钟，且workmode==0时执行自动反冲洗 */
+		/* 过滤仓传感器持续低水位 N 秒(times.auto_backwash_trigger_sec, 默认 30 秒) + WorkMode==0 才执行自动反冲洗 */
 		/* 新增 g_action_lock == 0 检查：手动换水/反冲洗在跑时不能触发自动反冲洗（避免硬件冲突） */
 		if(Filter_Sensor == 0 && aliot_data.WorkMode == 0  && auto_backwash_active == 0 && aliot_data.Rinse.RinsePump == 0 && start_flag == 0 && g_action_lock == 0
 			&& dev_cfg_feat(DEV_FEAT_AUTO_BACKWASH) != 0U
@@ -353,6 +436,7 @@ uint8_t start_flag = 0;
 							&interval_percent);
 						g_auto_backwash_rinse = WaterTiming_AdjustDuration(
 							get_rinse_timeout(), 21U, &rinse_percent);
+						g_auto_backwash_rinse = rinse_limit(g_auto_backwash_rinse);
 						g_auto_backwash_tail = WaterTiming_AdjustDuration(60U, 22U,
 							&tail_percent);
 						filter_sensor_low_tick = 0;  /* 重置计时 */
@@ -389,7 +473,7 @@ uint8_t start_flag = 0;
 				case 2:{		//根据One_Rinse_Time映射决定排污泵到冲洗泵间隔，开冲洗、关排污（与手动 case 2 对齐）
 					auto_backwash_timeout++;
 			if(auto_backwash_timeout >= g_auto_backwash_interval){
-						Wash_pump_UP;				//打开冲洗泵
+						rinse_out(1U);				//打开冲洗泵
 						Sewage_pump_OFF;			//关闭排污泵
 						auto_backwash_state = 3;
 						auto_backwash_timeout = 0;
@@ -405,7 +489,7 @@ uint8_t start_flag = 0;
 						auto_backwash_timeout = 0;
 						g_auto_backwash_interval = 0;
 						g_auto_backwash_rinse = 0;
-						Wash_pump_Down;				//关冲洗泵（排污泵继续开）
+						rinse_out(0U);				//关冲洗泵（排污泵继续开）
 						auto_backwash_state = 4;
 					}
 				}break;
@@ -455,16 +539,17 @@ uint8_t start_flag = 0;
 				once_rinse_timeout = 0;
 				once_rinse_target = WaterTiming_AdjustDuration(get_rinse_timeout(), 30U,
 					&rinse_percent);
+				once_rinse_target = rinse_limit(once_rinse_target);
 				CLOSE_Circulating_pump;			/* 极简反冲洗:关循环泵(用户要求) */
 				g_action_lock = 1;					/* 持锁:让 PUMP_APP 不动循环泵,保持关 */
 				once_rinse_holds_lock = 1U;			/* 记下: 这把锁是自己设的 */
-				Wash_pump_UP;
+				rinse_out(1U);
 				rt_kprintf("Once_Rinse started, will run %us (%u%%)\r\n",
 					(unsigned)once_rinse_target, (unsigned)rinse_percent);
 			} else if(once_rinse_active == 1){
 				/* 跑期间 App 主动发 0 取消(允许云端立即中断) */
 				if(aliot_data.Once_Rinse == 0){
-					Wash_pump_Down;
+					rinse_out(0U);
 					if(once_rinse_holds_lock != 0U){	/* 只清自己的锁 */
 						g_action_lock = 0U;
 						once_rinse_holds_lock = 0U;
@@ -477,7 +562,7 @@ uint8_t start_flag = 0;
 				} else {
 					once_rinse_timeout++;
 					if(once_rinse_timeout >= once_rinse_target){
-						Wash_pump_Down;
+						rinse_out(0U);
 						if(once_rinse_holds_lock != 0U){	/* 只清自己的锁 */
 							g_action_lock = 0U;
 							once_rinse_holds_lock = 0U;
@@ -520,6 +605,7 @@ uint8_t start_flag = 0;
 						&interval_percent);
 					g_rinse_remaining = WaterTiming_AdjustDuration(
 						get_rinse_timeout(), 41U, &rinse_percent);
+					g_rinse_remaining = rinse_limit(g_rinse_remaining);
 					g_backwash_tail = WaterTiming_AdjustDuration(30U, 42U,
 						&tail_percent);
 					RinsePump_state = 1;
@@ -542,7 +628,7 @@ uint8_t start_flag = 0;
 					rt_kprintf("RinsePump_state = %d\r\n",RinsePump_state);
 					timeout++;
 					if(timeout >= g_backwash_interval){
-						Wash_pump_UP;				//打开冲洗泵
+						rinse_out(1U);				//打开冲洗泵
 						Sewage_pump_OFF;		//关闭排污泵
 						RinsePump_state = 3;
 						timeout = 0;
@@ -557,7 +643,7 @@ uint8_t start_flag = 0;
 					}
 					if(timeout >= g_rinse_remaining){
 						timeout = 0;
-						Wash_pump_Down;			//关冲洗泵（排污泵继续开）
+						rinse_out(0U);			//关冲洗泵（排污泵继续开）
 						/* 回水阀由 PUMP_APP 接管时自动开 */
 						RinsePump_state = 4;
 						g_rinse_remaining = 0;
@@ -601,7 +687,7 @@ uint8_t start_flag = 0;
 				start_flag = 0;
 				Filter_Valve_OFF;
 				Sewage_pump_OFF;
-				Wash_pump_Down;
+				rinse_out(0U);
 				CLOSE_Circulating_pump;
 				Aliyun_Property_Reported("{\"RinsePump\":0}");
 			}
@@ -618,7 +704,7 @@ uint8_t start_flag = 0;
 		 * 首次进入线程只允许从安全空闲状态开始，避免 DC1 长开并永久占用动作锁。 */
 		if(cube_startup_safe_reset != 0U){
 			cube_startup_safe_reset = 0U;
-			Wash_pump_Down;
+			rinse_out(0U);
 			Filter_Valve_OFF;
 			Forced_Valve_OFF;
 			Sewage_pump_OFF;
@@ -658,7 +744,8 @@ uint8_t start_flag = 0;
 				cube_rinse_total_guard = 0U;
 				auto_rinse_target = WaterTiming_AdjustDuration(get_rinse_timeout(), 50U,
 					&rinse_percent);
-				Wash_pump_UP;  // 开反冲洗泵
+				auto_rinse_target = rinse_limit(auto_rinse_target);
+				rinse_out(1U);  // 开反冲洗泵
 				rt_kprintf("Auto rinse pump started, will run for %u seconds (%u%%)\r\n",
 					(unsigned)auto_rinse_target, (unsigned)rinse_percent);
 			}
@@ -669,7 +756,7 @@ uint8_t start_flag = 0;
 			if (auto_rinse_target == 0U ||
 					auto_rinse_duration >= auto_rinse_target ||
 					cube_rinse_total_guard >= CUBE_AUTO_RINSE_MAX_RUN_SEC) {
-				Wash_pump_Down;
+				rinse_out(0U);
 				g_action_lock = 0U;
 				auto_rinse_active = 0;
 				auto_rinse_duration = 0;
@@ -689,7 +776,7 @@ uint8_t start_flag = 0;
 			}
 			// 如果自动反冲洗正在运行，先停止它
 			if (auto_rinse_active == 1) {
-				Wash_pump_Down;
+				rinse_out(0U);
 				g_action_lock = 0U;
 				auto_rinse_active = 0;
 				auto_rinse_duration = 0;
@@ -713,12 +800,13 @@ uint8_t start_flag = 0;
 						saved_cir_pump_gear = 0;
 					}
 					CLOSE_Circulating_pump;		//关循环泵
-					Wash_pump_UP;				//开反冲洗泵(DC1)
+					rinse_out(1U);				//开反冲洗泵(DC1)
 					/* 进入 case1 前一次性算出本次反冲洗时长，避免云端改值导致时序跳变 */
 					{
 						uint8_t rinse_percent;
 						g_rinse_remaining = WaterTiming_AdjustDuration(get_rinse_timeout(), 51U,
 							&rinse_percent);
+						g_rinse_remaining = rinse_limit(g_rinse_remaining);
 						rt_kprintf("[Manual Rinse] will run for %u seconds (%u%%)\r\n",
 							(unsigned)g_rinse_remaining, (unsigned)rinse_percent);
 					}
@@ -732,7 +820,7 @@ uint8_t start_flag = 0;
 					if(g_rinse_remaining == 0U || timeout >= g_rinse_remaining ||
 						cube_rinse_total_guard >= CUBE_MANUAL_RINSE_MAX_RUN_SEC){
 						timeout = 0;
-						Wash_pump_Down;			//关反冲洗泵
+						rinse_out(0U);			//关反冲洗泵
 						RinsePump_state = 2;
 						g_rinse_remaining = 0;	/* 状态机推进，清缓存 */
 					}
@@ -743,8 +831,8 @@ uint8_t start_flag = 0;
 						timeout = 0;
 						// 恢复循环泵到之前状态
 						if (saved_cir_pump_enabled == 1) {
-							OPEN_Circulating_pump(saved_cir_pump_gear * 100 +
-								(saved_cir_pump_gear > 0 ? 300 : 0));
+							OPEN_Circulating_pump(pump_gear_to_power(saved_cir_pump_gear));
+
 						} else {
 							CLOSE_Circulating_pump;
 						}
@@ -763,10 +851,10 @@ uint8_t start_flag = 0;
 			if(start_flag == 1){
 				start_flag = 0;
 				g_action_lock = 0U;
-				Wash_pump_Down;
+				rinse_out(0U);
 				// 恢复循环泵到之前状态
 				if (saved_cir_pump_enabled == 1) {
-					OPEN_Circulating_pump(saved_cir_pump_gear * 100 + (saved_cir_pump_gear > 0 ? 300 : 0));
+					OPEN_Circulating_pump(pump_gear_to_power(saved_cir_pump_gear));
 				} else {
 					CLOSE_Circulating_pump;
 				}
@@ -781,7 +869,8 @@ uint8_t start_flag = 0;
 		work_stage_update(WORK_TASK_RINSE_AUTO,
 			(auto_backwash_active != 0U) ? (uint8_t)(auto_backwash_state + 1U) : 0U);
 
-		rt_thread_mdelay(1000);
+		rinse_duty_tick();
+	rt_thread_mdelay(1000);
 	}
 }
 

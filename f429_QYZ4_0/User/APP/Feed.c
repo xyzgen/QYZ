@@ -19,7 +19,7 @@ void Feed_entry(void *parameter){
 //	RTC_ctrl.GetDate.WeekDay;
 	while(1){
 		static uint8_t last_Feed_state = 0;  // 0: 上次关闭, 1: 上次开启
-		if(sched_module_should_run(&aliot_data, SCHED_MOD_FEED,
+		if((dev_cfg_feat(DEV_FEAT_FEED) != 0U) && sched_module_should_run(&aliot_data, SCHED_MOD_FEED,
 				RTC_ctrl.GetTime.Hours, RTC_ctrl.GetTime.Minutes,
 				Week[RTC_ctrl.GetDate.WeekDay])){
 				OPEN_Feed;		//打开喂食器
@@ -33,7 +33,7 @@ void Feed_entry(void *parameter){
         if (last_Feed_state == 0 && current_Feed_state == 1)
         {
             // 停止循环泵 600 秒（10 分钟），到时自动恢复
-            CirPump_StartProtect(600);
+            CirPump_StartProtect(dev_cfg()->feed_pump_protect_sec);
         }
 
         // 记录本次状态，供下次比较

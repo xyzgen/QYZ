@@ -14,7 +14,6 @@
 #include <rtdbg.h>
 
 #define CHANGE_WATER_TIME_MAX_SEC    (24U * 60U * 60U)
-#define RINSE_TIME_MAX_SEC           (60U * 60U)
 #define RINSE_INTERVAL_MAX_SEC       (7U * 24U * 60U * 60U)
 
 /* time_param 取值上限: 两套格式都要收得下, 所以取满 32 bit.
@@ -364,7 +363,22 @@ if(cJSON_HasObjectItem(object,"Germicidal_lamp")){					//杀菌灯总开关
 						persist_then_report(&tmp_data, "Germicidal_lamp",
 							sched_mod_on(&tmp_data, SCHED_MOD_GERMICIDAL) ? "{\"Germicidal_lamp\":1}" : "{\"Germicidal_lamp\":0}");
 					}
-if (cJSON_HasObjectItem(object, "Feed")){							//喂食器总开关
+if(cJSON_HasObjectItem(object,"aging_pump")){						//困水仓总闸(1=启用困水仓流程)
+						struct Aliot_data tmp_data;
+						tmp_data = aliot_data;
+						tmp_data.aging_pump = (uint8_t)((cJSON_GetObjectItem(object,"aging_pump")->valueint != 0) ? 1U : 0U);
+						rt_kprintf("aging_pump = %d\r\n", tmp_data.aging_pump);
+						persist_then_report(&tmp_data, "aging_pump",
+							(tmp_data.aging_pump != 0U) ? "{\"aging_pump\":1}" : "{\"aging_pump\":0}");
+					}
+if(cJSON_HasObjectItem(object,"smart_force")){						//智能强排换水
+						struct Aliot_data tmp_data;
+						tmp_data = aliot_data;
+						tmp_data.smart_force = (uint8_t)((cJSON_GetObjectItem(object,"smart_force")->valueint != 0) ? 1U : 0U);
+						rt_kprintf("smart_force = %d\r\n", tmp_data.smart_force);
+						persist_then_report(&tmp_data, "smart_force",
+							(tmp_data.smart_force != 0U) ? "{\"smart_force\":1}" : "{\"smart_force\":0}");
+					}if (cJSON_HasObjectItem(object, "Feed")){							//喂食器总开关
 						struct Aliot_data tmp_data;
 						tmp_data = aliot_data;
 						sched_mod_set_on(&tmp_data, SCHED_MOD_FEED, cJSON_GetObjectItem(object, "Feed")->valueint);
@@ -463,7 +477,7 @@ if(cJSON_HasObjectItem(object,"Temp6")){					//Temp6总开关
 					if(cJSON_HasObjectItem(object,"One_Rinse_Time")){					//单次反冲时间
 						uint32_t new_value = 0U;
 						if(get_bounded_seconds(cJSON_GetObjectItem(object, "One_Rinse_Time"),
-									RINSE_TIME_MAX_SEC, "One_Rinse_Time", &new_value)){
+									dev_cfg()->rinse_time_max_sec, "One_Rinse_Time", &new_value)){
 							aliot_data.Rinse.One_Rinse_Time = new_value;
 							rt_kprintf("One_Rinse_Time = %d\r\n",aliot_data.Rinse.One_Rinse_Time);
 							memset(reply_data,0,sizeof(reply_data));
@@ -489,7 +503,7 @@ if(cJSON_HasObjectItem(object,"Temp6")){					//Temp6总开关
 					if(cJSON_HasObjectItem(object,"Rinse_Time")){						//手动反冲洗运行时间（B/C分支）
 						uint32_t new_value = 0U;
 						if(get_bounded_seconds(cJSON_GetObjectItem(object, "Rinse_Time"),
-									RINSE_TIME_MAX_SEC, "Rinse_Time", &new_value)){
+									dev_cfg()->rinse_time_max_sec, "Rinse_Time", &new_value)){
 							aliot_data.Rinse.Rinse_Time = new_value;
 							rt_kprintf("Rinse_Time = %d\r\n",aliot_data.Rinse.Rinse_Time);
 							memset(reply_data,0,sizeof(reply_data));

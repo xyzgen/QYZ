@@ -57,8 +57,8 @@
 * @brief 反冲洗电子球阀控制宏（利用板载闲置 DC6 通道）
   * @note  用于魔方/淡水反冲洗阀控制
   */
-	#define Forced_Valve_ON            io_dc_write(DEV_DC_ROLE_BACKWASH_VALVE, 1U)     // 强排电子球阀开 (角色化, 默认 DC6)
- #define Forced_Valve_OFF           io_dc_write(DEV_DC_ROLE_BACKWASH_VALVE, 0U)    // 强排电子球阀关
+	#define Forced_Valve_ON            io_dc_write(DEV_DC_ROLE_FORCE_VALVE, 1U)     // 强排电子球阀开 (角色化, 默认 DC6)
+ #define Forced_Valve_OFF           io_dc_write(DEV_DC_ROLE_FORCE_VALVE, 0U)    // 强排电子球阀关
  
 /* ========================================================================== */
 /*                          DC 通道硬件映射总表                                */
@@ -70,8 +70,8 @@
 /*  DC4 -> Back_water       (回水电子球阀)                                     */
 /*  DC5 -> Water_replenish  (补水电子球阀,本文件追加)                           */
 /*  DC6 -> Forced_Valve   (强排电子球阀,本文件追加)                         */
-/*  DC7 -> 保留 (未使用)                                                        */
-/*  DC8 -> 保留 (未使用)                                                        */
+/*  DC7 -> Temp6 (自定义口1, 由 Temp6.c 经角色层驱动)                          */
+/*  DC8 -> Temp5 (自定义口2, 由 Temp5.c 经角色层驱动)                          */
 /*  DC9 -> Germicidal       (杀菌灯,Ger模块直接用 Germicidal_ON/OFF,         */
 /*                            本文件不重复定义)                                 */
 /*                                                                            */
@@ -81,14 +81,14 @@
 /*               注意：物理上复用造浪泵驱动,不是独立IO)                         */
 /*                                                                            */
 /* ========================================================================== */
- #define Wash_pump_UP        io_dc_write(DEV_DC_ROLE_WASH_PUMP, 1U)        // 反冲洗泵开(角色化, 默认 DC1)
- #define Wash_pump_Down      io_dc_write(DEV_DC_ROLE_WASH_PUMP, 0U)        // 反冲洗泵关
+ #define Wash_pump_UP        io_dc_write(DEV_DC_ROLE_RINSE_PUMP, 1U)        // 反冲洗泵开(角色化, 默认 DC1)
+ #define Wash_pump_Down      io_dc_write(DEV_DC_ROLE_RINSE_PUMP, 0U)        // 反冲洗泵关
   
- #define Filter_Valve_ON     io_dc_write(DEV_DC_ROLE_FILTER_VALVE, 1U)     // 强排电子球阀开(角色化, 默认 DC2)
- #define Filter_Valve_OFF    io_dc_write(DEV_DC_ROLE_FILTER_VALVE, 0U)     // 强排电子球阀关
+ #define Filter_Valve_ON     io_dc_write(DEV_DC_ROLE_DRAINAGE_VALVE, 1U)     // 强排电子球阀开(角色化, 默认 DC2)
+ #define Filter_Valve_OFF    io_dc_write(DEV_DC_ROLE_DRAINAGE_VALVE, 0U)     // 强排电子球阀关
   
- #define Sewage_pump_ON      io_dc_write(DEV_DC_ROLE_SEWAGE_PUMP, 1U)      // 排污泵开(角色化, 默认 DC3)
- #define Sewage_pump_OFF     io_dc_write(DEV_DC_ROLE_SEWAGE_PUMP, 0U)      // 排污泵关
+ #define Sewage_pump_ON      io_dc_write(DEV_DC_ROLE_DRAINAGE_PUMP, 1U)      // 排污泵开(角色化, 默认 DC3)
+ #define Sewage_pump_OFF     io_dc_write(DEV_DC_ROLE_DRAINAGE_PUMP, 0U)      // 排污泵关
   
  #define Back_water_UP       io_dc_write(DEV_DC_ROLE_BACKWATER_VALVE, 1U)  // 回水电子球阀开(角色化, 默认 DC4)
  #define Back_water_Down     io_dc_write(DEV_DC_ROLE_BACKWATER_VALVE, 0U)  // 回水电子球阀关
@@ -108,9 +108,28 @@ typedef enum {
     RUN_MODE_MANUAL_DRAIN = 4   // 4: 手动排污中
 } run_mode_t;
 
-/* ========================================================================== */
-/*                   非阻塞状态机相关宏定义（全异步非阻塞）                      */
-/* ========================================================================== */
+/**
+ * @brief 档位 -> 泵功率(%) 的唯一换算
+ * @note  以前这个换算是散的: pump_app.c 里一张 switch 表(400..1000),
+ *        Drainage/反冲洗里又写成 gear*100+300. 两处默认值恰好一致, 但改一处
+ *        就会对不上。现在统一走这里, 斜率/截距都可配(pump.gear_offset/step)。
+ */
+static inline uint16_t pump_gear_to_power(uint8_t gear)
+{
+	const struct Dev_cfg *cfg = dev_cfg();
+
+	/* 0 档 = 停泵. 这里必须保住这个语义: 老代码里 gear=0 时算出来是 0,
+	 * 如果按 offset + 0 算会变成 30% 的"悄悄转", 属于危险的行为变化。 */
+	if (gear == 0U) {
+		return 0U;
+	}
+	return (uint16_t)((uint32_t)cfg->pump_gear_offset
+					+ (uint32_t)gear * (uint32_t)cfg->pump_gear_step);
+}
+
+/* ==========================================================================
+ *                   非阻塞状态机相关宏定义（全异步非阻塞）
+ * ========================================================================== */
  
  /**
   * @brief 获取系统运行时间（毫秒）

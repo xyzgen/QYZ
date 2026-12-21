@@ -105,9 +105,9 @@ static pump_seq_fsm_t g_pump_fsm = {0};
          /* ====== 开泵流程 ====== */
          case PUMP_START_STEP0:
              /* 已开启回水阀，启动 5 秒非阻塞延时 */
-             nonblock_delay_init(&fsm->delay, 5000);
+             nonblock_delay_init(&fsm->delay, (uint32_t)dev_cfg()->pump_valve_delay_ms);
              fsm->step = PUMP_START_STEP1;
-             rt_kprintf("[PUMP_SEQ] Waiting 5s for valve open...\r\n");
+             rt_kprintf("[PUMP_SEQ] Waiting %ums for valve open...\r\n", (unsigned)dev_cfg()->pump_valve_delay_ms);
              break;
              
          case PUMP_START_STEP1:
@@ -116,10 +116,9 @@ static pump_seq_fsm_t g_pump_fsm = {0};
                  /* 延时到期，启动循环泵 */
                  extern void pump1(uint16_t power);
                  /* 根据阿里云数据中的档位设置功率 */
-                 uint16_t power = 500;  /* 默认功率 */
-                 if (sched_mod_gear(&aliot_data, SCHED_MOD_CIRCULATION) > 0) {
-                     power = sched_mod_gear(&aliot_data, SCHED_MOD_CIRCULATION) * 100;
-                 }
+                 /* 档位换算统一走 pump_gear_to_power(); 没设档位时按 2 档(与原来写死的 500 等价) */
+                 uint8_t gear = sched_mod_gear(&aliot_data, SCHED_MOD_CIRCULATION);
+                 uint16_t power = pump_gear_to_power((uint8_t)((gear > 0U) ? gear : 2U));
                  pump1(power);
                  fsm->step = PUMP_START_STEP2;
                  rt_kprintf("[PUMP_SEQ] Pump ON (gear=%d, power=%d)\r\n", 

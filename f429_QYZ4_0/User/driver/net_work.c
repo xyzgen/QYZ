@@ -74,6 +74,8 @@ static void net_work_on_connected(void)
         SystemLED_State(3U);
 
         Aliyun_version_Reported(CURRENT_VERSIONS);
+        /* 联网后主动把当前配置报一次: 离线期间配置可能被改过, 连上就把真值刷回云端 */
+        dev_cfg_report_now();
         Aliyun_Subscribe_OTA();
         Aliyun_GET_NTP();
         rt_kprintf("ESP32-S3 MQTT connected\r\n");

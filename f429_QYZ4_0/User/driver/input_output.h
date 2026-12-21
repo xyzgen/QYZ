@@ -21,6 +21,8 @@ extern "C" {
  * ========================================================================== */
 
 /* 按角色驱动 DC 输出(内部查 dc_map; 角色没接口时是空操作) */
+/* 角色 -> 物理通道号(0 = 没接, 1..9 = DCx) */
+uint8_t io_dc_port(uint8_t role);
 void io_dc_write(uint8_t role, uint8_t on);
 /* 按角色读 DC 输出的实际电平(用于"冲洗泵还在转吗"这类判断) */
 uint8_t io_dc_read(uint8_t role);
@@ -38,9 +40,10 @@ uint8_t io_cgq_invert(uint8_t ch);
 uint8_t io_cgq_role_valid(uint8_t role);
 
 /* 三个业务角色的水位(1 = 缺水/无水, 0 = 有水), 语义与旧 CGQ1/CGQ2/CGQ3 一致 */
-#define SENSOR_PUMP_BAY   io_cgq_read_role(DEV_CGQ_ROLE_PUMP_BAY)
+#define SENSOR_CLEAN_WATER io_cgq_read_role(DEV_CGQ_ROLE_CLEAN_WATER)
 #define SENSOR_FILTER     io_cgq_read_role(DEV_CGQ_ROLE_FILTER)
 #define SENSOR_SEDIMENT   io_cgq_read_role(DEV_CGQ_ROLE_SEDIMENT)
+#define SENSOR_SALT_TANK  io_cgq_read_role(DEV_CGQ_ROLE_SALT_TANK)
 
 /**************************���? start*******************************/
 
@@ -51,7 +54,7 @@ uint8_t io_cgq_role_valid(uint8_t role);
  * 返回 1:DC1 处于 HIGH(冲洗泵开)   返回 0:DC1 处于 LOW(冲洗泵关)
  * ★ 2026-11: 冲洗泵接哪一路由配置决定, 这里改成按角色读, 不再写死 OUT1. */
 static inline uint8_t is_wash_pump_on(void){
-    return io_dc_read(DEV_DC_ROLE_WASH_PUMP);
+    return io_dc_read(DEV_DC_ROLE_RINSE_PUMP);
 }
 #define DC2_ON		HAL_GPIO_WritePin(OUT2_GPIO_Port,OUT2_Pin,GPIO_PIN_SET)
 #define DC2_OFF		HAL_GPIO_WritePin(OUT2_GPIO_Port,OUT2_Pin,GPIO_PIN_RESET)

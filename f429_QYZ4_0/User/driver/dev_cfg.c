@@ -74,6 +74,10 @@ static uint16_t dev_cfg_profile_feat_mask(uint8_t profile)
 	{ (key), (alias), (id), (uint16_t)offsetof(struct Dev_cfg, field), \
 	  (lo), (hi), (def), DEV_CFG_T_U16, 0U, 0U, 0U }
 
+#define CFG_FEATBIT(key, alias, id, field, which) \
+	{ (key), (alias), (id), (uint16_t)offsetof(struct Dev_cfg, field), \
+	  0U, 1U, 0U, DEV_CFG_T_BIT, DEV_CFG_F_FEATBIT, (which), 0U }
+
 #define CFG_BIT(key, alias, id, field, which, def) \
 	{ (key), (alias), (id), (uint16_t)offsetof(struct Dev_cfg, field), \
 	  0U, 1U, (def), DEV_CFG_T_BIT, 0U, (which), 0U }
@@ -81,12 +85,18 @@ static uint16_t dev_cfg_profile_feat_mask(uint8_t profile)
 #define CFG_DC(role, key, alias) \
 	{ (key), (alias), (uint16_t)(0x0010U + (role)), \
 	  (uint16_t)(offsetof(struct Dev_cfg, dc_map) + (role)), \
-	  0U, DEV_DC_PORT_MAX, (role), DEV_CFG_T_U8, DEV_CFG_F_DANGER, 0U, 0U }
+	  0U, DEV_DC_PORT_MAX, (role), DEV_CFG_T_U8, (DEV_CFG_F_DANGER | DEV_CFG_F_DISABLE_ON_BAD), 0U, 0U }
 
+/* 同 CFG_DC, 但默认值 0 = 不接(新功能不能改变老机器的默认行为) */
+#define CFG_DC0(role, key, alias) \
+	{ (key), (alias), (uint16_t)(0x0010U + (role)), \
+	  (uint16_t)(offsetof(struct Dev_cfg, dc_map) + (role)), \
+	  0U, DEV_DC_PORT_MAX, 0U, DEV_CFG_T_U8, (DEV_CFG_F_DANGER | DEV_CFG_F_DISABLE_ON_BAD), 0U, 0U }
+/* 0 = 这个仓没接传感器(可选); 1..8 = 接第几路 CGQ */
 #define CFG_CGQ(role, key, alias, def) \
 	{ (key), (alias), (uint16_t)(0x0020U + (role)), \
 	  (uint16_t)(offsetof(struct Dev_cfg, cgq_map) + (role)), \
-	  1U, 8U, (def), DEV_CFG_T_U8, DEV_CFG_F_DANGER, 0U, 0U }
+	  0U, 8U, (def), DEV_CFG_T_U8, (DEV_CFG_F_DANGER | DEV_CFG_F_DISABLE_ON_BAD), 0U, 0U }
 
 const struct Dev_cfg_item dev_cfg_items[] = {
 	/* ---------------- 元信息 ---------------- */
@@ -98,47 +108,49 @@ const struct Dev_cfg_item dev_cfg_items[] = {
 	  0U, DEV_FEAT_ALL_MASK, 0U, DEV_CFG_T_U16, DEV_CFG_F_DANGER, 0U, 0U },
 
 	/* ---------------- 功能位(可单独开关) ---------------- */
-	CFG_BIT("feat.auto_backwash", "auto_backwash", 0x0004U, feat_mask, 0U, 0U),
-	CFG_BIT("feat.auto_refill", "auto_refill", 0x0005U, feat_mask, 1U, 0U),
-	CFG_BIT("feat.periodic_rinse", "periodic_rinse", 0x0006U, feat_mask, 2U, 0U),
-	CFG_BIT("feat.ph_change_water", "ph_change_water", 0x0007U, feat_mask, 3U, 0U),
-	CFG_BIT("feat.change_water", "change_water", 0x0008U, feat_mask, 4U, 0U),
-	CFG_BIT("feat.drainage", "drainage", 0x0009U, feat_mask, 5U, 0U),
-	CFG_BIT("feat.wave_pump", "wave_pump", 0x000AU, feat_mask, 6U, 0U),
-	CFG_BIT("feat.germicidal", "germicidal", 0x000BU, feat_mask, 7U, 0U),
-	CFG_BIT("feat.feed", "feed", 0x000CU, feat_mask, 8U, 0U),
-	CFG_BIT("feat.lack_water_guard", "lack_water_guard", 0x000DU, feat_mask, 9U, 0U),
+	CFG_FEATBIT("feat.auto_backwash", "auto_backwash", 0x0004U, feat_mask, 0U),
+	CFG_FEATBIT("feat.auto_refill", "auto_refill", 0x0005U, feat_mask, 1U),
+	CFG_FEATBIT("feat.periodic_rinse", "periodic_rinse", 0x0006U, feat_mask, 2U),
+	CFG_FEATBIT("feat.ph_change_water", "ph_change_water", 0x0007U, feat_mask, 3U),
+	CFG_FEATBIT("feat.change_water", "change_water", 0x0008U, feat_mask, 4U),
+	CFG_FEATBIT("feat.drainage", "drainage", 0x0009U, feat_mask, 5U),
+	CFG_FEATBIT("feat.wave_pump", "wave_pump", 0x000AU, feat_mask, 6U),
+	CFG_FEATBIT("feat.germicidal", "germicidal", 0x000BU, feat_mask, 7U),
+	CFG_FEATBIT("feat.feed", "feed", 0x000CU, feat_mask, 8U),
+	CFG_FEATBIT("feat.lack_water_guard", "lack_water_guard", 0x000DU, feat_mask, 9U),
 
 	/* ---------------- DC 口分配(角色 -> 第几路) ---------------- */
-	CFG_DC(DEV_DC_ROLE_WASH_PUMP, "io.wash_pump", "wash_pump"),
-	CFG_DC(DEV_DC_ROLE_FILTER_VALVE, "io.filter_valve", "filter_valve"),
-	CFG_DC(DEV_DC_ROLE_SEWAGE_PUMP, "io.sewage_pump", "sewage_pump"),
+	CFG_DC(DEV_DC_ROLE_RINSE_PUMP, "io.rinse_pump", "rinse_pump"),
+	CFG_DC(DEV_DC_ROLE_DRAINAGE_VALVE, "io.drainage_valve", "drainage_valve"),
+	CFG_DC(DEV_DC_ROLE_DRAINAGE_PUMP, "io.drainage_pump", "drainage_pump"),
 	CFG_DC(DEV_DC_ROLE_BACKWATER_VALVE, "io.backwater_valve", "backwater_valve"),
 	CFG_DC(DEV_DC_ROLE_REFILL_VALVE, "io.refill_valve", "refill_valve"),
-	CFG_DC(DEV_DC_ROLE_BACKWASH_VALVE, "io.backwash_valve", "backwash_valve"),
-	CFG_DC(DEV_DC_ROLE_AUX1, "io.aux1", "aux1"),
-	CFG_DC(DEV_DC_ROLE_AUX2, "io.aux2", "aux2"),
-	CFG_DC(DEV_DC_ROLE_GERMICIDAL, "io.germicidal", "germicidal"),
+	CFG_DC(DEV_DC_ROLE_FORCE_VALVE, "io.force_valve", "force_valve"),
+	/* 自定义口 1/2: DC7 = Temp6, DC8 = Temp5(角色号==口号, 默认映射不变) */
+	CFG_DC(DEV_DC_ROLE_TEMP6, "io.temp6", "aux1"),
+	CFG_DC(DEV_DC_ROLE_TEMP5, "io.temp5", "aux2"),
+	CFG_DC(DEV_DC_ROLE_GERMICIDAL, "io.germicidal", "dc_germicidal"),
+	/* 困水仓: 默认 0(不接), 配了口才启用对应逻辑 */
+	CFG_DC0(DEV_DC_ROLE_AGING_PUMP, "io.aging_pump", "aging_pump"),
+	CFG_DC0(DEV_DC_ROLE_AGING_VALVE, "io.aging_valve", "aging_valve"),
+	CFG_DC0(DEV_DC_ROLE_AGING_REFILL_VALVE, "io.aging_refill_valve", "aging_refill_valve"),
 
 	/* ---------------- 水位传感器 ---------------- */
-	CFG_CGQ(DEV_CGQ_ROLE_PUMP_BAY, "sensor.pump_bay", "pump_bay", 1U),
+	CFG_CGQ(DEV_CGQ_ROLE_CLEAN_WATER, "sensor.clean_water", 0, 1U),
 	CFG_CGQ(DEV_CGQ_ROLE_FILTER, "sensor.filter", "filter", 2U),
 	CFG_CGQ(DEV_CGQ_ROLE_SEDIMENT, "sensor.sediment", "sediment", 3U),
+	/* 困水仓水位 D: 默认 0 = 没接 */
+	{ "sensor.aging_tank", "aging_tank", 0x0024U,
+	  (uint16_t)(offsetof(struct Dev_cfg, cgq_map) + DEV_CGQ_ROLE_AGING_TANK),
+	  0U, 8U, 0U, DEV_CFG_T_U8, (DEV_CFG_F_DANGER | DEV_CFG_F_DISABLE_ON_BAD), 0U, 0U },
+	/* 盐箱: 允许 0 = 没接(淡水机型默认), 接了就配 1..8; id 用 0x0028, 不要和掩码 0x0023 撞 */
+	{ "sensor.salt_tank", "salt_tank", 0x0028U,
+	  (uint16_t)(offsetof(struct Dev_cfg, cgq_map) + DEV_CGQ_ROLE_SALT_TANK),
+	  0U, 8U, 0U, DEV_CFG_T_U8, (DEV_CFG_F_DANGER | DEV_CFG_F_DISABLE_ON_BAD), 0U, 0U },
 	{ "sensor.cgq_invert_mask", "cgq_invert_mask", 0x0023U,
 	  (uint16_t)offsetof(struct Dev_cfg, cgq_inv_mask),
 	  0U, 0xFFU, 0x0FU, DEV_CFG_T_U16, DEV_CFG_F_DANGER, 0U, 0U },
-	{ "sensor.cgq1_invert", "cgq1_invert", 0x0024U,
-	  (uint16_t)offsetof(struct Dev_cfg, cgq_inv_mask),
-	  0U, 1U, 1U, DEV_CFG_T_BIT, DEV_CFG_F_DANGER, 0U, 0U },
-	{ "sensor.cgq2_invert", "cgq2_invert", 0x0025U,
-	  (uint16_t)offsetof(struct Dev_cfg, cgq_inv_mask),
-	  0U, 1U, 1U, DEV_CFG_T_BIT, DEV_CFG_F_DANGER, 1U, 0U },
-	{ "sensor.cgq3_invert", "cgq3_invert", 0x0026U,
-	  (uint16_t)offsetof(struct Dev_cfg, cgq_inv_mask),
-	  0U, 1U, 1U, DEV_CFG_T_BIT, DEV_CFG_F_DANGER, 2U, 0U },
-	{ "sensor.cgq4_invert", "cgq4_invert", 0x0027U,
-	  (uint16_t)offsetof(struct Dev_cfg, cgq_inv_mask),
-	  0U, 1U, 1U, DEV_CFG_T_BIT, DEV_CFG_F_DANGER, 3U, 0U },
+
 
 	/* ---------------- 冲洗 / 反冲洗 ---------------- */
 	CFG_U16("times.rinse_pump_sec", "rinse_pump_sec", 0x0100U, rinse_pump_sec, 1U, 3600U, 30U),
@@ -158,6 +170,14 @@ const struct Dev_cfg_item dev_cfg_items[] = {
 	CFG_U16("times.refill_low_confirm_sec", "refill_low_confirm_sec", 0x010EU, refill_low_confirm_sec, 0U, 600U, 15U),
 	CFG_U16("times.refill_high_confirm_sec", "refill_high_confirm_sec", 0x010FU, refill_high_confirm_sec, 0U, 600U, 30U),
 	CFG_U16("times.refill_max_run_sec", "refill_max_run_sec", 0x0110U, refill_max_run_sec, 1U, 60000U, 1800U),
+	CFG_U16("times.aging_refill_low_confirm_sec", "aging_refill_low_confirm_sec", 0x0111U, aging_refill_low_confirm_sec, 0U, 600U, 10U),
+	CFG_U16("times.aging_refill_high_confirm_sec", "aging_refill_high_confirm_sec", 0x0112U, aging_refill_high_confirm_sec, 0U, 600U, 10U),
+	CFG_U16("times.aging_refill_max_run_sec", "aging_refill_max_run_sec", 0x0113U, aging_refill_max_run_sec, 1U, 60000U, 1800U),
+	CFG_U16("times.rinse_pump_max_on_sec", "rinse_pump_max_on_sec", 0x0114U, rinse_pump_max_on_sec, 0U, 3600U, 0U),
+	CFG_U16("times.rinse_pump_run_sec", "rinse_pump_run_sec", 0x0115U, rinse_pump_run_sec, 0U, 3600U, 0U),
+	CFG_U16("times.rinse_pump_rest_sec", "rinse_pump_rest_sec", 0x0116U, rinse_pump_rest_sec, 0U, 3600U, 0U),
+	/* 65535 = uint16 上限(18.2h); 冲冲洗不需要更长, 再长也存不下 */
+	CFG_U16("times.rinse_time_max_sec", "rinse_time_max_sec", 0x0117U, rinse_time_max_sec, 600U, 65535U, 3600U),
 
 	/* ---------------- 换水 ---------------- */
 	CFG_U16("times.change_valve_wait_sec", "change_valve_wait_sec", 0x0120U, change_valve_wait_sec, 0U, 600U, 5U),
@@ -167,6 +187,10 @@ const struct Dev_cfg_item dev_cfg_items[] = {
 	CFG_U16("times.change_pulse_on_sec", "change_pulse_on_sec", 0x0124U, change_pulse_on_sec, 0U, 60000U, 50U),
 	CFG_U16("times.change_short_threshold_sec", "change_short_threshold_sec", 0x0125U, change_short_threshold_sec, 0U, 60000U, 120U),
 	CFG_U16("times.change_ph_trigger_sec", "change_ph_trigger_sec", 0x012EU, change_ph_trigger_sec, 1U, 60000U, 30U),
+	/* 换水第 5 阶段的循环泵提档(补水跟不上时 70% -> 80% -> ...) */
+	CFG_U16("pump.change_circ_power_start", "change_circ_power_start", 0x0150U, change_circ_power_start, 0U, 1000U, 700U),
+	CFG_U16("pump.change_circ_power_step", "change_circ_power_step", 0x0151U, change_circ_power_step, 0U, 1000U, 100U),
+	CFG_U16("pump.change_circ_power_max", "change_circ_power_max", 0x0152U, change_circ_power_max, 0U, 1000U, 1000U),
 	CFG_U16("times.change_final_rinse_sec", "change_final_rinse_sec", 0x0126U, change_final_rinse_sec, 0U, 3600U, 30U),
 	CFG_U16("times.change_stage1_sec", "change_stage1_sec", 0x0127U, change_stage1_sec, 0U, 60000U, 120U),
 	CFG_U16("times.change_second_div", "change_second_div", 0x0128U, change_second_div, 1U, 1000U, 10U),
@@ -190,7 +214,8 @@ const struct Dev_cfg_item dev_cfg_items[] = {
 	CFG_U16("times.pump_lack_guard_sec", "pump_lack_guard_sec", 0x0141U, pump_lack_guard_sec, 0U, 600U, 5U),
 	CFG_U16("pump.gear_offset", "gear_offset", 0x0142U, pump_gear_offset, 0U, 1000U, 300U),
 	CFG_U16("pump.gear_step", "gear_step", 0x0143U, pump_gear_step, 0U, 1000U, 100U),
-	CFG_U16("times.waterlevel_report_sec", "waterlevel_report_sec", 0x0144U, waterlevel_report_sec, 1U, 60000U, 120U)
+	CFG_U16("times.waterlevel_report_sec", "waterlevel_report_sec", 0x0144U, waterlevel_report_sec, 1U, 60000U, 120U),
+	CFG_U16("times.feed_pump_protect_sec", "feed_pump_protect_sec", 0x0145U, feed_pump_protect_sec, 0U, 3600U, 600U)
 };
 
 const uint16_t dev_cfg_item_count = (uint16_t)(sizeof(dev_cfg_items) / sizeof(dev_cfg_items[0]));
@@ -200,10 +225,18 @@ uint8_t dev_cfg_build_profile(void)
 {
 	return (uint8_t)DEV_CFG_BUILD_PROFILE;
 }
+const char *dev_cfg_profile_name(uint8_t profile)
+{
+	const struct Dev_cfg_item *item = dev_cfg_find_item("profile");
+	const char *name = dev_cfg_item_name(item, (uint32_t)profile);
+
+	return (name != 0) ? name : "unknown";
+}
 
 #undef CFG_U8
 #undef CFG_U16
 #undef CFG_BIT
+#undef CFG_FEATBIT
 #undef CFG_DC
 #undef CFG_CGQ
 
@@ -289,7 +322,7 @@ uint32_t dev_cfg_default_of(const struct Dev_cfg_item *item)
 	if (item->id == 0x0001U) {
 		return (uint32_t)DEV_CFG_BUILD_PROFILE;
 	}
-	if (item->type == DEV_CFG_T_BIT) {
+	if ((item->type == DEV_CFG_T_BIT) && ((item->flags & DEV_CFG_F_FEATBIT) != 0U)) {
 		return (dev_cfg_profile_feat_mask((uint8_t)DEV_CFG_BUILD_PROFILE) & (1U << item->bit)) ? 1U : 0U;
 	}
 	if ((item->id == 0x0002U) || (item->id == 0x0003U)) {
@@ -454,9 +487,11 @@ void dev_cfg_load_defaults(struct Dev_cfg *cfg)
 	for (role = 0U; role < DEV_DC_ROLE_COUNT; role++) {
 		cfg->dc_map[role] = role;
 	}
-	cfg->cgq_map[DEV_CGQ_ROLE_PUMP_BAY] = 1U;
+	cfg->cgq_map[DEV_CGQ_ROLE_CLEAN_WATER] = 1U;
 	cfg->cgq_map[DEV_CGQ_ROLE_FILTER] = 2U;
 	cfg->cgq_map[DEV_CGQ_ROLE_SEDIMENT] = 3U;
+	cfg->cgq_map[DEV_CGQ_ROLE_SALT_TANK] = 0U;		/* 默认不接: 淡水机型没有盐箱 */
+	cfg->cgq_map[DEV_CGQ_ROLE_AGING_TANK] = 0U;		/* 默认不接: 没有困水仓 */
 	cfg->cgq_inv_mask = 0x0FU;		/* CGQ1~CGQ4 默认取反(与 input_output.h 原宏一致) */
 
 	for (i = 0U; i < dev_cfg_item_count; i++) {
@@ -504,7 +539,15 @@ uint16_t dev_cfg_sanitize(struct Dev_cfg *cfg)
 		}
 		value = dev_cfg_item_get(cfg, item);
 		if ((value < (uint32_t)item->min) || (value > (uint32_t)item->max)) {
-			(void)dev_cfg_item_set(cfg, item, dev_cfg_default_of(item));
+			/* 接线类(dc/sensor)越界 -> 置 0 = "这一路不接", 绝不猜一个相邻端口;
+			 * 时间类越界 -> 钳到最近的边界(60000 秒冲洗没有意义, 但 3600 是合法上限). */
+			if ((item->flags & DEV_CFG_F_DISABLE_ON_BAD) != 0U) {
+				(void)dev_cfg_item_set(cfg, item, 0U);
+			} else if (value < (uint32_t)item->min) {
+				(void)dev_cfg_item_set(cfg, item, item->min);
+			} else {
+				(void)dev_cfg_item_set(cfg, item, item->max);
+			}
 			fixed++;
 		}
 	}
@@ -535,7 +578,10 @@ uint16_t dev_cfg_sanitize(struct Dev_cfg *cfg)
 	for (role = 0U; role < DEV_CGQ_ROLE_COUNT; role++) {
 		uint8_t ch = cfg->cgq_map[role];
 
-		if ((ch < 1U) || (ch > 8U) || (seen_cgq[ch] != 0U)) {
+		if (ch == 0U) {
+			continue;			/* 0 = 这个角色没接传感器(如淡水机型的盐箱) */
+		}
+		if ((ch > 8U) || (seen_cgq[ch] != 0U)) {
 			cfg->cgq_map[role] = 0U;
 			fixed++;
 			continue;
@@ -560,7 +606,12 @@ uint16_t dev_cfg_sanitize(struct Dev_cfg *cfg)
 		cfg->change_pulse_on_sec = cfg->change_pulse_period_sec;
 		fixed++;
 	}
-	if ((cfg->change_flow_num == 0U) || (cfg->change_flow_den == 0U)) {
+	/* 流量修正系数: 0 或"比例离谱"(<0.1 或 >10 倍)都当配置错误处理.
+	 * 只判 0 是不够的: 分子被钳成 1 而分母还是 11, 换水实际只跑 1/11 的时间,
+	 * 云端却显示"设置成功" —— 这种"合法但荒谬"的值必须一起拦掉。 */
+	if ((cfg->change_flow_num == 0U) || (cfg->change_flow_den == 0U)
+		|| ((uint32_t)cfg->change_flow_num * 10U < (uint32_t)cfg->change_flow_den)
+		|| ((uint32_t)cfg->change_flow_num > (uint32_t)cfg->change_flow_den * 10U)) {
 		cfg->change_flow_num = 25U;
 		cfg->change_flow_den = 11U;
 		fixed++;

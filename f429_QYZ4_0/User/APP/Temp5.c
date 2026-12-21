@@ -9,8 +9,9 @@
 #include "pump.h"
 #include "input_output.h"
 
-#define CLOSE_Temp5 	DC8_OFF
-#define OPEN_Temp5 		DC8_ON
+/* 2026-11: 走角色层, 第几路由设备配置 io.temp5 决定(默认 DC8) */
+#define CLOSE_Temp5 	io_dc_write(DEV_DC_ROLE_TEMP5, 0U)
+#define OPEN_Temp5 		io_dc_write(DEV_DC_ROLE_TEMP5, 1U)
 
 static uint8_t Week[8] = {0x00,0x01,0x02,0x04,0x08,0x10,0x20,0x40};
 						//  0     1    2    3    4    5    6     日
