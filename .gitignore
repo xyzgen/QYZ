@@ -1,0 +1,53 @@
+# ==========================================================================
+# QYZ3 / QYZ4 应用源码仓库
+# 仅跟踪两个工程的自定义应用源码，其余文件保留在本地工作区、不入库：
+#   User/APP/          业务功能
+#   User/driver/       项目驱动封装
+#   User/board_init/   板级初始化
+#   User/cjson_*/      仅 handle_cJSON、parse_cJSON、rt_cjson_tools 自研适配层
+# 第三方库（CMSIS、HAL、RT-Thread、Paho MQTT、cJSON 原库及副本）、SDK、
+# 编译产物、Keil/CubeMX 工程文件、文档、备份和临时文件均不跟踪。
+# ==========================================================================
+
+/*
+!/.gitignore
+
+!/f429_QYZ3_0/
+!/f429_QYZ4_0/
+
+# ---------------- f429_QYZ3_0 ----------------
+/f429_QYZ3_0/*
+!/f429_QYZ3_0/User/
+/f429_QYZ3_0/User/*
+!/f429_QYZ3_0/User/APP/
+!/f429_QYZ3_0/User/board_init/
+!/f429_QYZ3_0/User/driver/
+!/f429_QYZ3_0/User/cjson_inc/
+!/f429_QYZ3_0/User/cjson_src/
+
+# ---------------- f429_QYZ4_0 ----------------
+/f429_QYZ4_0/*
+!/f429_QYZ4_0/User/
+/f429_QYZ4_0/User/*
+!/f429_QYZ4_0/User/APP/
+!/f429_QYZ4_0/User/board_init/
+!/f429_QYZ4_0/User/driver/
+!/f429_QYZ4_0/User/cjson_inc/
+!/f429_QYZ4_0/User/cjson_src/
+
+# ---------------- cJSON: 仅自研适配层，不含上游原库 ----------------
+/f429_QYZ3_0/User/cjson_inc/*
+!/f429_QYZ3_0/User/cjson_inc/handle_cJSON.h
+!/f429_QYZ3_0/User/cjson_inc/parse_cJSON.h
+!/f429_QYZ3_0/User/cjson_inc/rt_cjson_tools.h
+/f429_QYZ3_0/User/cjson_src/*
+!/f429_QYZ3_0/User/cjson_src/handle_cJSON.c
+!/f429_QYZ3_0/User/cjson_src/parse_cJSON.c
+
+/f429_QYZ4_0/User/cjson_inc/*
+!/f429_QYZ4_0/User/cjson_inc/handle_cJSON.h
+!/f429_QYZ4_0/User/cjson_inc/parse_cJSON.h
+!/f429_QYZ4_0/User/cjson_inc/rt_cjson_tools.h
+/f429_QYZ4_0/User/cjson_src/*
+!/f429_QYZ4_0/User/cjson_src/handle_cJSON.c
+!/f429_QYZ4_0/User/cjson_src/parse_cJSON.c
